@@ -2,7 +2,8 @@ import React, { useState, useEffect, useCallback } from "react";
 import { ChevronLeft, Lock, Settings, Users, Clock, Inbox, Wallet, CalendarRange, Eye, EyeOff } from "lucide-react";
 import {
   verifyOwnerCode,
-  setOwnerCode,
+  changeOwnerCode,
+  clearOwnerSession,
   getEditRequestsAdmin,
   getAbsenceRequestsAdmin,
   getNotificationEmail,
@@ -10,6 +11,7 @@ import {
   hasResendApiKey,
   setResendApiKey,
 } from "../lib/api";
+import { getOwnerCode } from "../lib/session";
 import ThemeToggle from "../components/ThemeToggle";
 import RefreshButton from "../components/RefreshButton";
 import PinPad from "../components/PinPad";
@@ -20,8 +22,6 @@ import RequestsPanel from "../components/owner/RequestsPanel";
 import PendingHours from "../components/owner/PendingHours";
 import MonthlySummary from "../components/owner/MonthlySummary";
 
-const SESSION_KEY = "ore-owner-unlocked";
-
 const TABS = [
   { key: "richieste", label: "Richieste", icon: Inbox },
   { key: "dapagare", label: "Da pagare", icon: Wallet },
@@ -31,7 +31,7 @@ const TABS = [
 ];
 
 export default function OwnerSide({ navigate }) {
-  const [unlocked, setUnlocked] = useState(() => sessionStorage.getItem(SESSION_KEY) === "true");
+  const [unlocked, setUnlocked] = useState(() => Boolean(getOwnerCode()));
   const [codeValue, setCodeValue] = useState("");
   const [codeError, setCodeError] = useState("");
   const [verifying, setVerifying] = useState(false);
@@ -60,7 +60,6 @@ export default function OwnerSide({ navigate }) {
     try {
       const ok = await verifyOwnerCode(code);
       if (ok) {
-        sessionStorage.setItem(SESSION_KEY, "true");
         setUnlocked(true);
       } else {
         setCodeError("Codice errato, riprova.");
@@ -75,7 +74,7 @@ export default function OwnerSide({ navigate }) {
   }, []);
 
   function lock() {
-    sessionStorage.removeItem(SESSION_KEY);
+    clearOwnerSession();
     setUnlocked(false);
     setCodeValue("");
   }
@@ -193,7 +192,7 @@ function OwnerCodeSection() {
     setSaving(true);
     setError("");
     try {
-      await setOwnerCode(code);
+      await changeOwnerCode(code);
       setDone(true);
     } catch (e) {
       setError(e.message || "Errore nel salvataggio.");

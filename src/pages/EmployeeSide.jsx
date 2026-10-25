@@ -3,6 +3,7 @@ import { Clock, Plus, Lock, PencilLine, CalendarOff, CalendarDays, ChevronLeft, 
 import {
   getEmployeesPublic,
   verifyEmployeePin,
+  clearEmployeeSession,
   getShiftsForEmployeeDate,
   addShift,
   createEditRequest,
@@ -78,6 +79,7 @@ export default function EmployeeSide({ navigate }) {
     setNotifications(null);
     setProposals(null);
     setPendingHours(null);
+    clearEmployeeSession();
   }
 
   const handlePinComplete = useCallback(

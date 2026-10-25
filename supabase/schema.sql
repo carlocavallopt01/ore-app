@@ -1,23 +1,38 @@
 -- Schema per l'app ORE (timbratura ore dipendenti + calcolo stipendi).
 -- Incollare per intero in Supabase -> SQL Editor -> Run.
 --
--- Modello di sicurezza: come in Scontrino, non ci sono account personali,
--- solo un PIN a 4 cifre per dipendente + un codice a 6 cifre per il
--- Titolare. Per evitare che PIN, costo orario e codice Titolare vengano
--- letti in chiaro da chiunque apra l'app:
---   - la tabella employees NON è mai leggibile direttamente (niente SELECT
---     per anon): esiste una vista pubblica senza pin/hourly_rate per la
---     griglia dipendenti, e una funzione RPC riservata al Titolare per la
---     gestione completa;
---   - i PIN si verificano solo tramite RPC che restituiscono true/false;
---   - i turni, una volta salvati, non hanno una policy UPDATE/DELETE per
---     anon: la modifica/cancellazione passa solo da funzioni RPC "admin_*",
---     così un client onesto (l'app stessa) non può nemmeno per errore
---     modificare un turno bloccato lato dipendente.
--- Non è sicurezza "bancaria" (chi conosce URL e chiave pubblica del
--- progetto e legge questo file può comunque chiamare le stesse funzioni
--- RPC): per un livello più alto servirebbe Supabase Auth, estensione
--- possibile in futuro ma non necessaria per l'uso interno attuale.
+-- Modello di sicurezza: niente account personali, solo un PIN a 4 cifre
+-- per dipendente + un codice a 6 cifre per il Titolare. A differenza delle
+-- versioni precedenti di questo file, qui il PIN/codice NON è solo un
+-- controllo mostrato una volta dall'interfaccia: ogni singola funzione
+-- riservata del database lo ripretende e lo riverifica da sé, a ogni
+-- chiamata. Questo perché chiunque conosca l'indirizzo pubblico del
+-- progetto Supabase (visibile nel codice dell'app: non è un segreto)
+-- potrebbe altrimenti chiamare le stesse funzioni RPC direttamente,
+-- scavalcando completamente l'interfaccia.
+--   - le tabelle (employees, shifts, edit_requests, absence_requests,
+--     payments, settings) non hanno MAI una policy di lettura o scrittura
+--     per anon: nessun dato è raggiungibile con una query diretta;
+--   - ogni lettura o scrittura passa da una funzione RPC "security
+--     definer" che prima di fare qualunque cosa chiama assert_owner_code()
+--     (per le funzioni riservate al Titolare) o assert_employee_pin() (per
+--     quelle del singolo dipendente): se il codice/PIN passato non è
+--     quello giusto, la funzione si ferma con un errore e non succede
+--     nulla;
+--   - l'app tiene il codice/PIN già verificato in sessionStorage del
+--     browser (si perde chiudendo la scheda) e lo ripresenta da sola a
+--     ogni chiamata successiva: per chi usa l'app cambia nulla, il PIN si
+--     inserisce una volta sola come prima;
+--   - l'invio email (send_email/notify_owner) non è più richiamabile
+--     dall'esterno: lo usano solo i trigger interni (nuova richiesta,
+--     richiesta risolta), mai l'app direttamente.
+-- Resta un modello "a codice condiviso" (chi conosce il PIN di un collega
+-- può usarlo), non equivalente ad account personali con permessi
+-- differenziati: per quello servirebbe Supabase Auth, un'estensione
+-- possibile in futuro ma non necessaria per l'uso interno attuale. Non c'è
+-- nemmeno un limite ai tentativi di PIN/codice (nessun blocco dopo N
+-- tentativi sbagliati): un PIN a 4 cifre resta in teoria indovinabile da
+-- uno script che ne provi tanti di seguito, molto lentamente nel tempo.
 
 create extension if not exists "pgcrypto";
 
@@ -81,21 +96,13 @@ create index if not exists shifts_date_idx on shifts (date);
 
 alter table shifts enable row level security;
 
--- Lettura: serve sia al dipendente (turni di oggi) sia al Titolare
--- (storico completo, riepiloghi).
+-- Nessuna policy di lettura/scrittura per anon: prima la tabella aveva
+-- policy aperte a chiunque (SELECT e INSERT), qui rimosse. Lettura e
+-- scrittura passano solo dalle funzioni RPC (employee_shifts_for_date,
+-- employee_add_shift, admin_get_shifts, admin_update_shift,
+-- admin_delete_shift), che verificano PIN/codice prima di eseguire.
 drop policy if exists "shifts anon select" on shifts;
-create policy "shifts anon select" on shifts
-  for select to anon using (true);
-
--- Inserimento: sia il dipendente (nuovo turno di oggi) sia il Titolare
--- (turno dimenticato su data passata) creano righe allo stesso modo.
 drop policy if exists "shifts anon insert" on shifts;
-create policy "shifts anon insert" on shifts
-  for insert to anon with check (true);
-
--- Nessuna policy UPDATE/DELETE per anon: un turno salvato è bloccato per
--- il dipendente. Il Titolare modifica/elimina solo tramite le funzioni
--- admin_update_shift / admin_delete_shift qui sotto.
 
 -- ---------------------------------------------------------------------
 -- Tabella pagamenti ("pagato fino al ...", non un elenco per turno)
@@ -111,12 +118,10 @@ create index if not exists payments_employee_idx on payments (employee_id, date_
 
 alter table payments enable row level security;
 
+-- Nessuna policy per anon: lettura solo tramite admin_get_payments,
+-- scrittura solo tramite mark_paid / admin_update_payment /
+-- admin_delete_payment, tutte riservate al Titolare.
 drop policy if exists "payments anon select" on payments;
-create policy "payments anon select" on payments
-  for select to anon using (true);
-
--- Nessuna policy INSERT per anon: si registra un pagamento solo tramite
--- la funzione mark_paid, riservata alla schermata Titolare.
 
 -- ---------------------------------------------------------------------
 -- Richieste di modifica turno
@@ -164,16 +169,12 @@ create index if not exists edit_requests_stato_idx on edit_requests (stato);
 
 alter table edit_requests enable row level security;
 
+-- Nessuna policy per anon: lettura solo tramite admin_get_edit_requests /
+-- employee_get_unseen_edit_requests, scrittura solo tramite
+-- employee_create_edit_request / resolve_edit_request /
+-- mark_edit_request_seen.
 drop policy if exists "edit_requests anon select" on edit_requests;
-create policy "edit_requests anon select" on edit_requests
-  for select to anon using (true);
-
 drop policy if exists "edit_requests anon insert" on edit_requests;
-create policy "edit_requests anon insert" on edit_requests
-  for insert to anon with check (stato = 'in_attesa' and risolta_at is null);
-
--- Nessuna policy UPDATE per anon: si accetta/rifiuta solo tramite la
--- funzione resolve_edit_request (schermata Titolare).
 
 -- ---------------------------------------------------------------------
 -- Richieste di assenza
@@ -206,16 +207,12 @@ create index if not exists absence_requests_stato_idx on absence_requests (stato
 
 alter table absence_requests enable row level security;
 
+-- Nessuna policy per anon: lettura solo tramite admin_get_absence_requests
+-- / employee_get_unseen_absence_requests, scrittura solo tramite
+-- employee_create_absence_request / resolve_absence_request /
+-- mark_absence_request_seen.
 drop policy if exists "absence_requests anon select" on absence_requests;
-create policy "absence_requests anon select" on absence_requests
-  for select to anon using (true);
-
 drop policy if exists "absence_requests anon insert" on absence_requests;
-create policy "absence_requests anon insert" on absence_requests
-  for insert to anon with check (stato = 'in_attesa' and risolta_at is null);
-
--- Nessuna policy UPDATE per anon: si accetta/rifiuta solo tramite la
--- funzione resolve_absence_request (schermata Titolare).
 
 -- ---------------------------------------------------------------------
 -- Tabella impostazioni (codice Titolare)
@@ -228,6 +225,44 @@ create table if not exists settings (
 alter table settings enable row level security;
 -- Nessuna policy per anon: il codice Titolare si verifica/imposta solo
 -- tramite le funzioni verify_owner_code / set_owner_code.
+
+-- ---------------------------------------------------------------------
+-- Funzioni interne di verifica (MAI concesse ad anon/public: le richiama
+-- solo il codice delle altre funzioni qui sotto, che gira con i permessi
+-- del proprietario della funzione indipendentemente dai permessi di chi
+-- ha chiamato la funzione pubblica). Sollevano un'eccezione se il
+-- codice/PIN passato non è quello giusto, fermando l'esecuzione della
+-- funzione chiamante prima che faccia qualunque cosa.
+-- ---------------------------------------------------------------------
+create or replace function assert_owner_code(p_code text)
+returns void
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  if not exists (select 1 from settings where key = 'owner_code' and value->>'code' = p_code) then
+    raise exception 'Codice Titolare non valido';
+  end if;
+end;
+$$;
+revoke execute on function assert_owner_code(text) from public, anon;
+
+create or replace function assert_employee_pin(p_employee_id uuid, p_pin text)
+returns void
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  if p_employee_id is null or not exists (
+    select 1 from employees where id = p_employee_id and pin = p_pin and attivo = true
+  ) then
+    raise exception 'PIN non valido';
+  end if;
+end;
+$$;
+revoke execute on function assert_employee_pin(uuid, text) from public, anon;
 
 -- ---------------------------------------------------------------------
 -- Funzioni RPC: PIN dipendente e codice Titolare
@@ -257,40 +292,52 @@ as $$
 $$;
 grant execute on function verify_owner_code(text) to anon;
 
-create or replace function set_owner_code(p_code text)
+-- Per cambiare il codice serve conoscere quello attuale (p_current_code),
+-- verificato da assert_owner_code: prima non era così, chiunque poteva
+-- impostarne uno nuovo senza sapere quello vecchio.
+drop function if exists set_owner_code(text);
+
+create or replace function set_owner_code(p_new_code text, p_current_code text default '')
 returns void
 language plpgsql
 security definer
 set search_path = public
 as $$
 begin
-  if p_code !~ '^[0-9]{6}$' then
+  perform assert_owner_code(p_current_code);
+  if p_new_code !~ '^[0-9]{6}$' then
     raise exception 'Il codice Titolare deve avere esattamente 6 cifre';
   end if;
-  insert into settings (key, value) values ('owner_code', jsonb_build_object('code', p_code))
+  insert into settings (key, value) values ('owner_code', jsonb_build_object('code', p_new_code))
   on conflict (key) do update set value = excluded.value;
 end;
 $$;
-grant execute on function set_owner_code(text) to anon;
+grant execute on function set_owner_code(text, text) to anon;
 
 -- ---------------------------------------------------------------------
--- Funzioni RPC: gestione dipendenti (riservate alla schermata Titolare,
--- protetta a livello di interfaccia dal codice a 6 cifre)
+-- Funzioni RPC: gestione dipendenti (riservate al Titolare: ognuna
+-- verifica p_owner_code prima di fare qualunque cosa)
 -- ---------------------------------------------------------------------
-create or replace function get_employees_admin()
+drop function if exists get_employees_admin();
+
+create or replace function get_employees_admin(p_owner_code text default '')
 returns setof employees
-language sql
+language plpgsql
 security definer
 set search_path = public
 as $$
-  select * from employees order by attivo desc, nome;
+begin
+  perform assert_owner_code(p_owner_code);
+  return query select * from employees order by attivo desc, nome;
+end;
 $$;
-grant execute on function get_employees_admin() to anon;
+grant execute on function get_employees_admin(text) to anon;
 
--- Firma precedente (senza giorno di paga): rimossa per evitare ambiguità
--- con quella nuova a 6 argomenti, che ha un default sull'ultimo.
+-- Firme precedenti (senza giorno di paga, o senza codice Titolare):
+-- rimosse per evitare ambiguità con quella nuova a 8 argomenti.
 drop function if exists admin_save_employee(uuid, text, text, numeric, boolean);
 drop function if exists admin_save_employee(uuid, text, text, numeric, boolean, int);
+drop function if exists admin_save_employee(uuid, text, text, numeric, boolean, int, text);
 
 create or replace function admin_save_employee(
   p_id uuid,
@@ -299,7 +346,8 @@ create or replace function admin_save_employee(
   p_hourly_rate numeric,
   p_attivo boolean,
   p_payday int default null,
-  p_email text default null
+  p_email text default null,
+  p_owner_code text default ''
 )
 returns uuid
 language plpgsql
@@ -309,6 +357,7 @@ as $$
 declare
   v_id uuid;
 begin
+  perform assert_owner_code(p_owner_code);
   if p_id is null then
     insert into employees (nome, pin, hourly_rate, attivo, payday, email)
     values (trim(p_nome), p_pin, p_hourly_rate, p_attivo, p_payday, nullif(trim(coalesce(p_email, '')), ''))
@@ -323,16 +372,81 @@ begin
   return v_id;
 end;
 $$;
-grant execute on function admin_save_employee(uuid, text, text, numeric, boolean, int, text) to anon;
+grant execute on function admin_save_employee(uuid, text, text, numeric, boolean, int, text, text) to anon;
 
 -- ---------------------------------------------------------------------
--- Funzioni RPC: gestione turni da parte del Titolare
+-- Funzioni RPC: turni
 -- ---------------------------------------------------------------------
+-- Lato dipendente: legge/crea solo i propri turni, verificando il PIN a
+-- ogni chiamata (prima bastava una query diretta sulla tabella, senza
+-- alcun controllo).
+create or replace function employee_shifts_for_date(p_employee_id uuid, p_pin text, p_date date)
+returns setof shifts
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  perform assert_employee_pin(p_employee_id, p_pin);
+  return query select * from shifts where employee_id = p_employee_id and date = p_date order by start_time;
+end;
+$$;
+grant execute on function employee_shifts_for_date(uuid, text, date) to anon;
+
+create or replace function employee_add_shift(p_employee_id uuid, p_pin text, p_date date, p_start_time time, p_end_time time)
+returns uuid
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_id uuid;
+begin
+  perform assert_employee_pin(p_employee_id, p_pin);
+  if p_end_time <= p_start_time then
+    raise exception 'L''orario di uscita deve essere dopo quello di entrata';
+  end if;
+  insert into shifts (employee_id, date, start_time, end_time, locked)
+  values (p_employee_id, p_date, p_start_time, p_end_time, true)
+  returning id into v_id;
+  return v_id;
+end;
+$$;
+grant execute on function employee_add_shift(uuid, text, date, time, time) to anon;
+
+-- Lato Titolare: legge qualsiasi turno (con filtri facoltativi), modifica
+-- o elimina qualsiasi turno.
+create or replace function admin_get_shifts(
+  p_owner_code text default '',
+  p_employee_id uuid default null,
+  p_date_from date default null,
+  p_date_to date default null
+)
+returns setof shifts
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  perform assert_owner_code(p_owner_code);
+  return query
+    select * from shifts
+    where (p_employee_id is null or employee_id = p_employee_id)
+      and (p_date_from is null or date >= p_date_from)
+      and (p_date_to is null or date <= p_date_to)
+    order by date desc, start_time;
+end;
+$$;
+grant execute on function admin_get_shifts(text, uuid, date, date) to anon;
+
+drop function if exists admin_update_shift(uuid, date, time, time);
+
 create or replace function admin_update_shift(
   p_shift_id uuid,
   p_date date,
   p_start_time time,
-  p_end_time time
+  p_end_time time,
+  p_owner_code text default ''
 )
 returns void
 language plpgsql
@@ -340,6 +454,7 @@ security definer
 set search_path = public
 as $$
 begin
+  perform assert_owner_code(p_owner_code);
   if p_end_time <= p_start_time then
     raise exception 'L''orario di uscita deve essere dopo quello di entrata';
   end if;
@@ -347,34 +462,96 @@ begin
     where id = p_shift_id;
 end;
 $$;
-grant execute on function admin_update_shift(uuid, date, time, time) to anon;
+grant execute on function admin_update_shift(uuid, date, time, time, text) to anon;
 
-create or replace function admin_delete_shift(p_shift_id uuid)
+drop function if exists admin_delete_shift(uuid);
+
+create or replace function admin_delete_shift(p_shift_id uuid, p_owner_code text default '')
 returns void
-language sql
+language plpgsql
 security definer
 set search_path = public
 as $$
+begin
+  perform assert_owner_code(p_owner_code);
   delete from shifts where id = p_shift_id;
+end;
 $$;
-grant execute on function admin_delete_shift(uuid) to anon;
+grant execute on function admin_delete_shift(uuid, text) to anon;
 
 -- ---------------------------------------------------------------------
--- Funzioni RPC: risoluzione richieste (con nota facoltativa del Titolare,
--- che il dipendente vede al prossimo accesso col PIN) e conferma di
--- lettura da parte del dipendente.
+-- Funzioni RPC: richieste di modifica turno
 -- ---------------------------------------------------------------------
--- Rimuove la vecchia firma a 2 argomenti se presente da un'installazione
--- precedente, per evitare ambiguità con la nuova a 3 argomenti (la terza,
--- p_risposta, ha un default e resterebbe altrimenti "nascosta" dietro la
--- firma più vecchia).
+-- Creazione lato dipendente: verifica il PIN, e se è la correzione di un
+-- turno esistente controlla che quel turno appartenga davvero a lui.
+create or replace function employee_create_edit_request(
+  p_employee_id uuid,
+  p_pin text,
+  p_shift_id uuid default null,
+  p_motivo text default null,
+  p_proposed_date date default null,
+  p_proposed_start_time time default null,
+  p_proposed_end_time time default null
+)
+returns uuid
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_id uuid;
+begin
+  perform assert_employee_pin(p_employee_id, p_pin);
+  if p_shift_id is not null and not exists (
+    select 1 from shifts where id = p_shift_id and employee_id = p_employee_id
+  ) then
+    raise exception 'Turno non trovato';
+  end if;
+  insert into edit_requests (shift_id, employee_id, motivo, proposed_date, proposed_start_time, proposed_end_time)
+  values (p_shift_id, p_employee_id, nullif(trim(coalesce(p_motivo, '')), ''), p_proposed_date, p_proposed_start_time, p_proposed_end_time)
+  returning id into v_id;
+  return v_id;
+end;
+$$;
+grant execute on function employee_create_edit_request(uuid, text, uuid, text, date, time, time) to anon;
+
+-- Lettura lato Titolare: tutte le richieste, con i dati del turno
+-- collegato "appiattiti" in shift_date/shift_start_time/shift_end_time
+-- (null se la richiesta propone un turno nuovo, non ne corregge uno
+-- esistente).
+create or replace function admin_get_edit_requests(p_owner_code text default '')
+returns table (
+  id uuid, shift_id uuid, employee_id uuid, motivo text,
+  proposed_date date, proposed_start_time time, proposed_end_time time,
+  stato text, created_at timestamptz, risolta_at timestamptz, risposta text, vista boolean,
+  shift_date date, shift_start_time time, shift_end_time time
+)
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  perform assert_owner_code(p_owner_code);
+  return query
+    select e.id, e.shift_id, e.employee_id, e.motivo, e.proposed_date, e.proposed_start_time, e.proposed_end_time,
+           e.stato, e.created_at, e.risolta_at, e.risposta, e.vista,
+           s.date, s.start_time, s.end_time
+    from edit_requests e
+    left join shifts s on s.id = e.shift_id
+    order by e.created_at desc;
+end;
+$$;
+grant execute on function admin_get_edit_requests(text) to anon;
+
+-- Rimuove le vecchie firme (senza codice Titolare, poi con codice ma
+-- senza i parametri usati qui sotto) per evitare ambiguità.
 drop function if exists resolve_edit_request(uuid, boolean);
-drop function if exists resolve_absence_request(uuid, boolean);
+drop function if exists resolve_edit_request(uuid, boolean, text);
 
 -- Se la richiesta accettata è una proposta di nuovo turno (shift_id nullo,
 -- giorno passato senza turno esistente), accettarla crea automaticamente
 -- il turno con i dati proposti dal dipendente.
-create or replace function resolve_edit_request(p_id uuid, p_accetta boolean, p_risposta text default null)
+create or replace function resolve_edit_request(p_id uuid, p_accetta boolean, p_risposta text default null, p_owner_code text default '')
 returns void
 language plpgsql
 security definer
@@ -387,6 +564,8 @@ declare
   v_proposed_start time;
   v_proposed_end time;
 begin
+  perform assert_owner_code(p_owner_code);
+
   select shift_id, employee_id, proposed_date, proposed_start_time, proposed_end_time
     into v_shift_id, v_employee_id, v_proposed_date, v_proposed_start, v_proposed_end
     from edit_requests
@@ -410,89 +589,227 @@ begin
     where id = p_id;
 end;
 $$;
-grant execute on function resolve_edit_request(uuid, boolean, text) to anon;
+grant execute on function resolve_edit_request(uuid, boolean, text, text) to anon;
 
-create or replace function resolve_absence_request(p_id uuid, p_accetta boolean, p_risposta text default null)
+drop function if exists mark_edit_request_seen(uuid);
+
+create or replace function mark_edit_request_seen(p_id uuid, p_employee_id uuid default null, p_pin text default '')
 returns void
-language sql
+language plpgsql
 security definer
 set search_path = public
 as $$
+begin
+  perform assert_employee_pin(p_employee_id, p_pin);
+  update edit_requests set vista = true where id = p_id and employee_id = p_employee_id;
+end;
+$$;
+grant execute on function mark_edit_request_seen(uuid, uuid, text) to anon;
+
+-- ---------------------------------------------------------------------
+-- Funzioni RPC: richieste di assenza
+-- ---------------------------------------------------------------------
+create or replace function employee_create_absence_request(
+  p_employee_id uuid,
+  p_pin text,
+  p_date_from date,
+  p_date_to date,
+  p_intera_giornata boolean,
+  p_time_from time default null,
+  p_time_to time default null,
+  p_motivo text default null
+)
+returns uuid
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_id uuid;
+begin
+  perform assert_employee_pin(p_employee_id, p_pin);
+  insert into absence_requests (employee_id, date_from, date_to, intera_giornata, time_from, time_to, motivo)
+  values (
+    p_employee_id, p_date_from, p_date_to, p_intera_giornata,
+    case when p_intera_giornata then null else p_time_from end,
+    case when p_intera_giornata then null else p_time_to end,
+    nullif(trim(coalesce(p_motivo, '')), '')
+  )
+  returning id into v_id;
+  return v_id;
+end;
+$$;
+grant execute on function employee_create_absence_request(uuid, text, date, date, boolean, time, time, text) to anon;
+
+create or replace function admin_get_absence_requests(p_owner_code text default '')
+returns setof absence_requests
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  perform assert_owner_code(p_owner_code);
+  return query select * from absence_requests order by created_at desc;
+end;
+$$;
+grant execute on function admin_get_absence_requests(text) to anon;
+
+drop function if exists resolve_absence_request(uuid, boolean);
+drop function if exists resolve_absence_request(uuid, boolean, text);
+
+create or replace function resolve_absence_request(p_id uuid, p_accetta boolean, p_risposta text default null, p_owner_code text default '')
+returns void
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  perform assert_owner_code(p_owner_code);
   update absence_requests
     set stato = case when p_accetta then 'accettata' else 'rifiutata' end,
         risolta_at = now(),
         risposta = p_risposta,
         vista = false
     where id = p_id and stato = 'in_attesa';
+end;
 $$;
-grant execute on function resolve_absence_request(uuid, boolean, text) to anon;
+grant execute on function resolve_absence_request(uuid, boolean, text, text) to anon;
 
-create or replace function mark_edit_request_seen(p_id uuid)
+drop function if exists mark_absence_request_seen(uuid);
+
+create or replace function mark_absence_request_seen(p_id uuid, p_employee_id uuid default null, p_pin text default '')
 returns void
-language sql
+language plpgsql
 security definer
 set search_path = public
 as $$
-  update edit_requests set vista = true where id = p_id;
+begin
+  perform assert_employee_pin(p_employee_id, p_pin);
+  update absence_requests set vista = true where id = p_id and employee_id = p_employee_id;
+end;
 $$;
-grant execute on function mark_edit_request_seen(uuid) to anon;
+grant execute on function mark_absence_request_seen(uuid, uuid, text) to anon;
 
-create or replace function mark_absence_request_seen(p_id uuid)
-returns void
-language sql
+-- ---------------------------------------------------------------------
+-- Funzioni RPC: esito richieste per il dipendente (mostrato al prossimo
+-- accesso col PIN) — sostituiscono le due query dirette di prima.
+-- ---------------------------------------------------------------------
+create or replace function employee_get_unseen_edit_requests(p_employee_id uuid, p_pin text default '')
+returns table (
+  id uuid, shift_id uuid, employee_id uuid, motivo text,
+  proposed_date date, proposed_start_time time, proposed_end_time time,
+  stato text, created_at timestamptz, risolta_at timestamptz, risposta text, vista boolean,
+  shift_date date, shift_start_time time, shift_end_time time
+)
+language plpgsql
 security definer
 set search_path = public
 as $$
-  update absence_requests set vista = true where id = p_id;
+begin
+  perform assert_employee_pin(p_employee_id, p_pin);
+  return query
+    select e.id, e.shift_id, e.employee_id, e.motivo, e.proposed_date, e.proposed_start_time, e.proposed_end_time,
+           e.stato, e.created_at, e.risolta_at, e.risposta, e.vista,
+           s.date, s.start_time, s.end_time
+    from edit_requests e
+    left join shifts s on s.id = e.shift_id
+    where e.employee_id = p_employee_id and e.vista = false and e.stato != 'in_attesa'
+    order by e.risolta_at desc;
+end;
 $$;
-grant execute on function mark_absence_request_seen(uuid) to anon;
+grant execute on function employee_get_unseen_edit_requests(uuid, text) to anon;
+
+create or replace function employee_get_unseen_absence_requests(p_employee_id uuid, p_pin text default '')
+returns setof absence_requests
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  perform assert_employee_pin(p_employee_id, p_pin);
+  return query
+    select * from absence_requests
+    where employee_id = p_employee_id and vista = false and stato != 'in_attesa'
+    order by risolta_at desc;
+end;
+$$;
+grant execute on function employee_get_unseen_absence_requests(uuid, text) to anon;
 
 -- ---------------------------------------------------------------------
 -- Funzioni RPC: pagamenti e riepiloghi (calcolo al minuto esatto)
 -- ---------------------------------------------------------------------
-create or replace function mark_paid(p_employee_id uuid, p_date_to date)
+drop function if exists mark_paid(uuid, date);
+
+create or replace function mark_paid(p_employee_id uuid, p_date_to date, p_owner_code text default '')
 returns void
-language sql
+language plpgsql
 security definer
 set search_path = public
 as $$
+begin
+  perform assert_owner_code(p_owner_code);
   insert into payments (employee_id, date_to) values (p_employee_id, p_date_to);
+end;
 $$;
-grant execute on function mark_paid(uuid, date) to anon;
+grant execute on function mark_paid(uuid, date, text) to anon;
+
+create or replace function admin_get_payments(p_owner_code text default '', p_employee_id uuid default null)
+returns setof payments
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  perform assert_owner_code(p_owner_code);
+  return query
+    select * from payments
+    where p_employee_id is null or employee_id = p_employee_id
+    order by date_to desc;
+end;
+$$;
+grant execute on function admin_get_payments(text, uuid) to anon;
 
 -- Annulla un pagamento registrato per errore: le ore fino a quella data
 -- tornano subito a comparire in "Da pagare" (il calcolo si basa sempre
 -- sull'ultimo pagamento rimasto).
-create or replace function admin_delete_payment(p_id uuid)
+drop function if exists admin_delete_payment(uuid);
+
+create or replace function admin_delete_payment(p_id uuid, p_owner_code text default '')
 returns void
-language sql
+language plpgsql
 security definer
 set search_path = public
 as $$
+begin
+  perform assert_owner_code(p_owner_code);
   delete from payments where id = p_id;
+end;
 $$;
-grant execute on function admin_delete_payment(uuid) to anon;
+grant execute on function admin_delete_payment(uuid, text) to anon;
 
 -- Corregge la data di un pagamento già registrato, senza doverlo prima
 -- annullare e poi rifare da capo.
-create or replace function admin_update_payment(p_id uuid, p_date_to date)
+drop function if exists admin_update_payment(uuid, date);
+
+create or replace function admin_update_payment(p_id uuid, p_date_to date, p_owner_code text default '')
 returns void
-language sql
+language plpgsql
 security definer
 set search_path = public
 as $$
+begin
+  perform assert_owner_code(p_owner_code);
   update payments set date_to = p_date_to where id = p_id;
+end;
 $$;
-grant execute on function admin_update_payment(uuid, date) to anon;
+grant execute on function admin_update_payment(uuid, date, text) to anon;
 
 -- Ore/costo non ancora pagati per ogni dipendente attivo, calcolati dal
 -- giorno successivo all'ultimo pagamento registrato (o da sempre, se il
 -- dipendente non è mai stato pagato).
--- Cambiare le colonne restituite richiede di eliminare prima la funzione
--- esistente (CREATE OR REPLACE non permette di cambiare il RETURNS TABLE).
 drop function if exists get_pending_hours();
 
-create or replace function get_pending_hours()
+create or replace function get_pending_hours(p_owner_code text default '')
 returns table (
   employee_id uuid,
   nome text,
@@ -503,36 +820,42 @@ returns table (
   total_hours numeric,
   total_cost numeric
 )
-language sql
+language plpgsql
 security definer
 set search_path = public
 as $$
-  select
-    e.id,
-    e.nome,
-    e.hourly_rate,
-    e.payday,
-    p.last_paid,
-    coalesce(sum(extract(epoch from (s.end_time - s.start_time)) / 60), 0)::bigint,
-    round(coalesce(sum(extract(epoch from (s.end_time - s.start_time)) / 60), 0) / 60.0, 2),
-    round(coalesce(sum(extract(epoch from (s.end_time - s.start_time)) / 60), 0) / 60.0 * e.hourly_rate, 2)
-  from employees e
-  left join lateral (
-    select max(date_to) as last_paid from payments where payments.employee_id = e.id
-  ) p on true
-  left join shifts s
-    on s.employee_id = e.id
-    and (p.last_paid is null or s.date > p.last_paid)
-  where e.attivo = true
-  group by e.id, e.nome, e.hourly_rate, e.payday, p.last_paid
-  order by e.nome;
+begin
+  perform assert_owner_code(p_owner_code);
+  return query
+    select
+      e.id,
+      e.nome,
+      e.hourly_rate,
+      e.payday,
+      p.last_paid,
+      coalesce(sum(extract(epoch from (s.end_time - s.start_time)) / 60), 0)::bigint,
+      round(coalesce(sum(extract(epoch from (s.end_time - s.start_time)) / 60), 0) / 60.0, 2),
+      round(coalesce(sum(extract(epoch from (s.end_time - s.start_time)) / 60), 0) / 60.0 * e.hourly_rate, 2)
+    from employees e
+    left join lateral (
+      select max(date_to) as last_paid from payments where payments.employee_id = e.id
+    ) p on true
+    left join shifts s
+      on s.employee_id = e.id
+      and (p.last_paid is null or s.date > p.last_paid)
+    where e.attivo = true
+    group by e.id, e.nome, e.hourly_rate, e.payday, p.last_paid
+    order by e.nome;
+end;
 $$;
-grant execute on function get_pending_hours() to anon;
+grant execute on function get_pending_hours(text) to anon;
 
 -- Riepilogo mensile per ogni dipendente con almeno un turno nel mese
 -- indicato (resta consultabile anche dopo che le ore sono state pagate,
 -- e include anche i dipendenti nel frattempo disattivati).
-create or replace function get_monthly_summary(p_year int, p_month int)
+drop function if exists get_monthly_summary(int, int);
+
+create or replace function get_monthly_summary(p_year int, p_month int, p_owner_code text default '')
 returns table (
   employee_id uuid,
   nome text,
@@ -543,27 +866,67 @@ returns table (
   total_cost numeric,
   shift_count bigint
 )
-language sql
+language plpgsql
 security definer
 set search_path = public
 as $$
-  select
-    e.id,
-    e.nome,
-    e.attivo,
-    e.hourly_rate,
-    sum(extract(epoch from (s.end_time - s.start_time)) / 60)::bigint,
-    round(sum(extract(epoch from (s.end_time - s.start_time)) / 60) / 60.0, 2),
-    round(sum(extract(epoch from (s.end_time - s.start_time)) / 60) / 60.0 * e.hourly_rate, 2),
-    count(s.id)
-  from employees e
-  join shifts s on s.employee_id = e.id
-  where s.date >= make_date(p_year, p_month, 1)
-    and s.date < (make_date(p_year, p_month, 1) + interval '1 month')::date
-  group by e.id, e.nome, e.attivo, e.hourly_rate
-  order by e.nome;
+begin
+  perform assert_owner_code(p_owner_code);
+  return query
+    select
+      e.id,
+      e.nome,
+      e.attivo,
+      e.hourly_rate,
+      sum(extract(epoch from (s.end_time - s.start_time)) / 60)::bigint,
+      round(sum(extract(epoch from (s.end_time - s.start_time)) / 60) / 60.0, 2),
+      round(sum(extract(epoch from (s.end_time - s.start_time)) / 60) / 60.0 * e.hourly_rate, 2),
+      count(s.id)
+    from employees e
+    join shifts s on s.employee_id = e.id
+    where s.date >= make_date(p_year, p_month, 1)
+      and s.date < (make_date(p_year, p_month, 1) + interval '1 month')::date
+    group by e.id, e.nome, e.attivo, e.hourly_rate
+    order by e.nome;
+end;
 $$;
-grant execute on function get_monthly_summary(int, int) to anon;
+grant execute on function get_monthly_summary(int, int, text) to anon;
+
+-- Ore da pagare per il singolo dipendente (mostrate sulla sua home dopo
+-- il PIN). A differenza di get_pending_hours() (riservata al Titolare),
+-- non restituisce mai il costo orario né i dati di altri dipendenti: solo
+-- le ore proprie, dallo stesso ultimo pagamento registrato in poi.
+drop function if exists get_pending_hours_for_employee(uuid);
+
+create or replace function get_pending_hours_for_employee(p_employee_id uuid, p_pin text default '')
+returns table (
+  from_date date,
+  total_minutes bigint,
+  total_hours numeric
+)
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  perform assert_employee_pin(p_employee_id, p_pin);
+  return query
+    select
+      p.last_paid,
+      coalesce(sum(extract(epoch from (s.end_time - s.start_time)) / 60), 0)::bigint,
+      round(coalesce(sum(extract(epoch from (s.end_time - s.start_time)) / 60), 0) / 60.0, 2)
+    from employees e
+    left join lateral (
+      select max(date_to) as last_paid from payments where payments.employee_id = e.id
+    ) p on true
+    left join shifts s
+      on s.employee_id = e.id
+      and (p.last_paid is null or s.date > p.last_paid)
+    where e.id = p_employee_id
+    group by p.last_paid;
+end;
+$$;
+grant execute on function get_pending_hours_for_employee(uuid, text) to anon;
 
 -- ---------------------------------------------------------------------
 -- Notifiche email al Titolare per le nuove richieste (facoltativo:
@@ -576,58 +939,83 @@ grant execute on function get_monthly_summary(int, int) to anon;
 -- ---------------------------------------------------------------------
 create extension if not exists pg_net;
 
-create or replace function set_notification_email(p_email text)
+drop function if exists set_notification_email(text);
+
+create or replace function set_notification_email(p_email text, p_owner_code text default '')
 returns void
-language sql
+language plpgsql
 security definer
 set search_path = public
 as $$
+begin
+  perform assert_owner_code(p_owner_code);
   insert into settings (key, value) values ('notification_email', jsonb_build_object('email', p_email))
   on conflict (key) do update set value = excluded.value;
+end;
 $$;
-grant execute on function set_notification_email(text) to anon;
+grant execute on function set_notification_email(text, text) to anon;
 
-create or replace function get_notification_email()
+drop function if exists get_notification_email();
+
+create or replace function get_notification_email(p_owner_code text default '')
 returns text
-language sql
+language plpgsql
 security definer
 set search_path = public
 as $$
-  select value->>'email' from settings where key = 'notification_email';
+begin
+  perform assert_owner_code(p_owner_code);
+  return (select value->>'email' from settings where key = 'notification_email');
+end;
 $$;
-grant execute on function get_notification_email() to anon;
+grant execute on function get_notification_email(text) to anon;
 
 -- La chiave Resend è scrivibile ma mai restituita in chiaro: solo
 -- has_resend_api_key() dice se risulta impostata (stesso principio dei
 -- PIN e del codice Titolare).
-create or replace function set_resend_api_key(p_key text)
+drop function if exists set_resend_api_key(text);
+
+create or replace function set_resend_api_key(p_key text, p_owner_code text default '')
 returns void
-language sql
+language plpgsql
 security definer
 set search_path = public
 as $$
+begin
+  perform assert_owner_code(p_owner_code);
   insert into settings (key, value) values ('resend_api_key', jsonb_build_object('key', p_key))
   on conflict (key) do update set value = excluded.value;
+end;
 $$;
-grant execute on function set_resend_api_key(text) to anon;
+grant execute on function set_resend_api_key(text, text) to anon;
 
-create or replace function has_resend_api_key()
+drop function if exists has_resend_api_key();
+
+create or replace function has_resend_api_key(p_owner_code text default '')
 returns boolean
-language sql
+language plpgsql
 security definer
 set search_path = public
 as $$
-  select exists (
+begin
+  perform assert_owner_code(p_owner_code);
+  return exists (
     select 1 from settings where key = 'resend_api_key' and coalesce(value->>'key', '') != ''
   );
+end;
 $$;
-grant execute on function has_resend_api_key() to anon;
+grant execute on function has_resend_api_key(text) to anon;
 
 -- Mittente sul dominio verificato su Resend. Se in futuro cambi dominio,
 -- basta rieseguire questo file dopo aver modificato la riga qui sotto.
 -- Invio generico: usato sia per notificare il Titolare sia per
 -- notificare un dipendente. Fire-and-forget, non fa mai fallire chi lo
 -- chiama (richiesta del dipendente o risoluzione del Titolare).
+-- Non più concessa ad anon: la chiama solo il codice dei trigger qui
+-- sotto (che gira con i permessi del proprietario della funzione, non
+-- quelli di chi ha generato l'evento), mai l'app direttamente. Prima
+-- era pubblica e chiunque avrebbe potuto mandare email arbitrarie dal
+-- dominio verificato.
 create or replace function send_email(p_to text, p_subject text, p_html text)
 returns void
 language plpgsql
@@ -657,7 +1045,7 @@ begin
   end;
 end;
 $$;
-grant execute on function send_email(text, text, text) to anon;
+revoke execute on function send_email(text, text, text) from public, anon;
 
 create or replace function notify_owner(p_subject text, p_html text)
 returns void
@@ -672,7 +1060,7 @@ begin
   perform send_email(v_email, p_subject, p_html);
 end;
 $$;
-grant execute on function notify_owner(text, text) to anon;
+revoke execute on function notify_owner(text, text) from public, anon;
 
 create or replace function notify_edit_request()
 returns trigger
@@ -840,16 +1228,17 @@ create index if not exists shift_proposals_employee_idx on shift_proposals (empl
 
 alter table shift_proposals enable row level security;
 -- Nessuna policy per anon sulla tabella base: creazione, lettura admin e
--- risposta del dipendente passano solo dalle funzioni RPC qui sotto (la
--- creazione è riservata alla schermata Titolare, protetta dal codice a 6
--- cifre; la risposta dal PIN del dipendente).
+-- risposta del dipendente passano solo dalle funzioni RPC qui sotto.
+
+drop function if exists create_shift_proposal(uuid, date, time, time, text);
 
 create or replace function create_shift_proposal(
   p_employee_id uuid,
   p_date date,
   p_start_time time,
   p_end_time time,
-  p_motivo text default null
+  p_motivo text default null,
+  p_owner_code text default ''
 )
 returns uuid
 language plpgsql
@@ -859,6 +1248,7 @@ as $$
 declare
   v_id uuid;
 begin
+  perform assert_owner_code(p_owner_code);
   if p_end_time <= p_start_time then
     raise exception 'L''orario di uscita deve essere dopo quello di entrata';
   end if;
@@ -868,33 +1258,53 @@ begin
   return v_id;
 end;
 $$;
-grant execute on function create_shift_proposal(uuid, date, time, time, text) to anon;
+grant execute on function create_shift_proposal(uuid, date, time, time, text, text) to anon;
 
-create or replace function get_shift_proposals_admin()
+drop function if exists get_shift_proposals_admin();
+
+create or replace function get_shift_proposals_admin(p_owner_code text default '')
 returns setof shift_proposals
-language sql
+language plpgsql
 security definer
 set search_path = public
 as $$
-  select * from shift_proposals order by created_at desc;
+begin
+  perform assert_owner_code(p_owner_code);
+  return query select * from shift_proposals order by created_at desc;
+end;
 $$;
-grant execute on function get_shift_proposals_admin() to anon;
+grant execute on function get_shift_proposals_admin(text) to anon;
 
-create or replace function get_pending_shift_proposals(p_employee_id uuid)
+drop function if exists get_pending_shift_proposals(uuid);
+
+create or replace function get_pending_shift_proposals(p_employee_id uuid, p_pin text default '')
 returns setof shift_proposals
-language sql
+language plpgsql
 security definer
 set search_path = public
 as $$
-  select * from shift_proposals
-    where employee_id = p_employee_id and stato = 'in_attesa'
-    order by created_at;
+begin
+  perform assert_employee_pin(p_employee_id, p_pin);
+  return query
+    select * from shift_proposals
+      where employee_id = p_employee_id and stato = 'in_attesa'
+      order by created_at;
+end;
 $$;
-grant execute on function get_pending_shift_proposals(uuid) to anon;
+grant execute on function get_pending_shift_proposals(uuid, text) to anon;
 
 -- Se il dipendente accetta, il turno proposto viene creato subito nella
--- tabella shifts (bloccato come ogni altro turno).
-create or replace function respond_shift_proposal(p_id uuid, p_accetta boolean, p_risposta text default null)
+-- tabella shifts (bloccato come ogni altro turno). Verifica anche che la
+-- proposta appartenga davvero al dipendente che risponde (p_employee_id).
+drop function if exists respond_shift_proposal(uuid, boolean, text);
+
+create or replace function respond_shift_proposal(
+  p_id uuid,
+  p_accetta boolean,
+  p_risposta text default null,
+  p_employee_id uuid default null,
+  p_pin text default ''
+)
 returns void
 language plpgsql
 security definer
@@ -906,10 +1316,12 @@ declare
   v_start time;
   v_end time;
 begin
+  perform assert_employee_pin(p_employee_id, p_pin);
+
   select employee_id, date, start_time, end_time
     into v_employee_id, v_date, v_start, v_end
     from shift_proposals
-    where id = p_id and stato = 'in_attesa'
+    where id = p_id and stato = 'in_attesa' and employee_id = p_employee_id
     for update;
 
   if not found then
@@ -928,7 +1340,7 @@ begin
     where id = p_id;
 end;
 $$;
-grant execute on function respond_shift_proposal(uuid, boolean, text) to anon;
+grant execute on function respond_shift_proposal(uuid, boolean, text, uuid, text) to anon;
 
 -- Notifica email al dipendente quando il Titolare gli propone un nuovo
 -- turno (solo se ha un'email impostata).
@@ -997,37 +1409,6 @@ create trigger trg_notify_owner_shift_proposal
   for each row
   when (old.stato = 'in_attesa' and new.stato != 'in_attesa')
   execute function notify_owner_shift_proposal_resolved();
-
--- ---------------------------------------------------------------------
--- Ore da pagare per il singolo dipendente (mostrate sulla sua home dopo
--- il PIN). A differenza di get_pending_hours() (riservata al Titolare),
--- non restituisce mai il costo orario né i dati di altri dipendenti: solo
--- le ore proprie, dallo stesso ultimo pagamento registrato in poi.
-create or replace function get_pending_hours_for_employee(p_employee_id uuid)
-returns table (
-  from_date date,
-  total_minutes bigint,
-  total_hours numeric
-)
-language sql
-security definer
-set search_path = public
-as $$
-  select
-    p.last_paid,
-    coalesce(sum(extract(epoch from (s.end_time - s.start_time)) / 60), 0)::bigint,
-    round(coalesce(sum(extract(epoch from (s.end_time - s.start_time)) / 60), 0) / 60.0, 2)
-  from employees e
-  left join lateral (
-    select max(date_to) as last_paid from payments where payments.employee_id = e.id
-  ) p on true
-  left join shifts s
-    on s.employee_id = e.id
-    and (p.last_paid is null or s.date > p.last_paid)
-  where e.id = p_employee_id
-  group by p.last_paid;
-$$;
-grant execute on function get_pending_hours_for_employee(uuid) to anon;
 
 -- ---------------------------------------------------------------------
 -- Dati iniziali (eseguire una sola volta; ON CONFLICT evita duplicati)

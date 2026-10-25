@@ -58,14 +58,21 @@ Il mittente delle email è impostato nel file `schema.sql` (funzione `send_email
 
 ## 6. Note sulla sicurezza dei PIN e del codice Titolare
 
-Come nel progetto Scontrino, l'accesso è tramite PIN/codice condiviso (non ci sono account personali): pensato per un uso interno, non per dati sensibili di alto valore.
+Come nel progetto Scontrino, l'accesso è tramite PIN/codice condiviso (non ci sono account personali): pensato per un uso interno, non equivalente ad account personali con permessi differenziati.
 
-- PIN dei dipendenti, costo orario e codice Titolare non sono mai leggibili con una semplice query dal browser: la tabella `employees` non ha alcuna policy di lettura pubblica, la griglia dipendenti usa una vista (`employees_public`) che espone solo id e nome, e la verifica di PIN/codice avviene tramite funzioni del database (RPC) che restituiscono solo "corretto/sbagliato".
-- Un turno salvato dal dipendente non ha una policy di modifica/cancellazione pubblica: il Titolare interviene solo tramite funzioni RPC dedicate (`admin_update_shift`, `admin_delete_shift`), così l'app stessa non può alterare un turno bloccato per errore.
-- La chiave API di Resend (se configurata) segue lo stesso principio dei PIN: si scrive tramite una funzione RPC ma non è mai restituita in chiaro — l'interfaccia sa solo dire "impostata" o "non impostata" (`has_resend_api_key()`), mai il suo valore.
-- Le funzioni riservate al Titolare (gestione dipendenti, turni, richieste, pagamenti) sono comunque richiamabili da chiunque conosca l'URL pubblico del progetto Supabase: la protezione è a livello di interfaccia (serve comunque il codice a 6 cifre per raggiungere quegli schermi), non un vero controllo di accesso lato database.
+- Nessuna tabella (`employees`, `shifts`, `edit_requests`, `absence_requests`, `payments`, `settings`) ha mai una policy di lettura o scrittura pubblica: nulla è raggiungibile con una query diretta dal browser.
+- Ogni funzione riservata del database (gestione dipendenti, turni, richieste, pagamenti, impostazioni) **verifica da sé il codice Titolare o il PIN del dipendente a ogni chiamata**, non solo una volta dall'interfaccia: chi conoscesse l'URL pubblico del progetto Supabase e provasse a chiamare quelle funzioni direttamente, scavalcando l'app, verrebbe comunque respinto senza il codice/PIN giusto.
+- L'app tiene il codice/PIN già verificato in `sessionStorage` del browser (si perde chiudendo la scheda) e lo ripresenta da sola a ogni chiamata successiva: per chi usa l'app non cambia nulla, si inserisce una volta sola come sempre.
+- PIN dei dipendenti, costo orario e codice Titolare non sono mai leggibili con una query diretta: la griglia dipendenti usa una vista pubblica (`employees_public`) che espone solo id e nome, e la verifica di PIN/codice avviene tramite funzioni RPC che restituiscono solo "corretto/sbagliato".
+- La chiave API di Resend (se configurata) segue lo stesso principio: si scrive tramite una funzione RPC ma non è mai restituita in chiaro — l'interfaccia sa solo dire "impostata" o "non impostata". L'invio email stesso non è richiamabile dall'esterno: lo usano solo i trigger interni dell'app, mai una chiamata diretta.
+- Per cambiare il codice Titolare serve conoscere quello attuale (non basta più indovinarne uno nuovo).
 
-Per un livello di sicurezza più alto (account personali, permessi differenziati) servirebbe integrare Supabase Auth: è un'estensione possibile in futuro, non necessaria per l'uso interno attuale.
+Cosa **non** copre questo modello, da tenere presente:
+- È un codice condiviso, non un account personale: chi conosce il PIN di un collega può usarlo come se fosse lui. Per permessi differenziati per persona servirebbe Supabase Auth, un'estensione possibile in futuro ma non necessaria per l'uso interno attuale.
+- Non c'è un limite ai tentativi di PIN/codice (nessun blocco dopo N tentativi sbagliati): un PIN a 4 cifre resta in teoria indovinabile da uno script che ne provi tanti di seguito, molto lentamente nel tempo.
+
+Se cambi dominio Supabase o rigeneri la chiave anon, nessuna di queste protezioni cambia comportamento: restano valide a prescindere da chi conosce l'URL del progetto.
+
 
 ## Struttura del progetto
 
@@ -74,7 +81,8 @@ Per un livello di sicurezza più alto (account personali, permessi differenziati
 - `src/pages/OwnerSide.jsx` — login Titolare, tab della dashboard.
 - `src/components/owner/` — Dipendenti, Turni, Richieste, Da pagare, Riepilogo mensile.
 - `src/context/ThemeContext.jsx` — tema chiaro/scuro automatico (fuso Europe/Rome) + override manuale.
-- `src/lib/api.js` — tutte le letture/scritture verso Supabase.
+- `src/lib/api.js` — tutte le letture/scritture verso Supabase (aggiunge automaticamente codice/PIN a ogni chiamata riservata).
+- `src/lib/session.js` — tiene in `sessionStorage` il codice Titolare o il PIN appena verificati, per la durata della scheda del browser.
 - `src/lib/time.js` — date/ore sempre in fuso Europe/Rome, formattazioni.
 - `src/lib/export.js` — esportazione riepiloghi in PDF/Excel.
 - `supabase/schema.sql` — schema del database da eseguire una sola volta su Supabase.

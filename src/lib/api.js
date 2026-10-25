@@ -1,4 +1,5 @@
 import { supabase } from "./supabaseClient";
+import { getOwnerCode, setOwnerCode, getEmployeeSession, setEmployeeSession } from "./session";
 
 function mapEmployee(row) {
   return {
@@ -25,6 +26,10 @@ function mapShift(row) {
   };
 }
 
+// Le righe arrivano "piatte" dalle funzioni admin_get_edit_requests /
+// employee_get_unseen_edit_requests (shift_date/shift_start_time/
+// shift_end_time), qui ricostruite come oggetto `shift` annidato per il
+// resto dell'app.
 function mapEditRequest(row) {
   return {
     id: row.id,
@@ -36,8 +41,8 @@ function mapEditRequest(row) {
     risoltaAt: row.risolta_at,
     risposta: row.risposta,
     vista: row.vista,
-    shift: row.shift
-      ? { date: row.shift.date, startTime: row.shift.start_time, endTime: row.shift.end_time }
+    shift: row.shift_id
+      ? { date: row.shift_date, startTime: row.shift_start_time, endTime: row.shift_end_time }
       : null,
     proposedDate: row.proposed_date,
     proposedStartTime: row.proposed_start_time,
@@ -104,6 +109,28 @@ function mapMonthlySummary(row) {
   };
 }
 
+// Aggiunge automaticamente il codice Titolare già verificato a una chiamata
+// RPC riservata al Titolare: ogni funzione del database lo ricontrolla da
+// sé, quindi non basta più essere passati dalla schermata del codice.
+async function ownerRpc(name, params = {}) {
+  const { data, error } = await supabase.rpc(name, { ...params, p_owner_code: getOwnerCode() });
+  if (error) throw error;
+  return data;
+}
+
+// Stesso principio per le funzioni riservate al dipendente che ha appena
+// verificato il proprio PIN.
+async function employeeRpc(name, params = {}) {
+  const session = getEmployeeSession();
+  const { data, error } = await supabase.rpc(name, {
+    ...params,
+    p_employee_id: session?.id,
+    p_pin: session?.pin || "",
+  });
+  if (error) throw error;
+  return data;
+}
+
 // ---------------------------------------------------------------------
 // Dipendenti
 // ---------------------------------------------------------------------
@@ -114,14 +141,13 @@ export async function getEmployeesPublic() {
 }
 
 export async function getEmployeesAdmin() {
-  const { data, error } = await supabase.rpc("get_employees_admin");
-  if (error) throw error;
+  const data = await ownerRpc("get_employees_admin");
   return data.map(mapEmployee);
 }
 
 // payday: null (non impostato), 0 (fine mese), 1-31 (giorno del mese).
 export async function saveEmployee({ id, nome, pin, hourlyRate, attivo, payday, email }) {
-  const { data, error } = await supabase.rpc("admin_save_employee", {
+  return ownerRpc("admin_save_employee", {
     p_id: id || null,
     p_nome: nome,
     p_pin: pin,
@@ -130,8 +156,6 @@ export async function saveEmployee({ id, nome, pin, hourlyRate, attivo, payday, 
     p_payday: payday === undefined ? null : payday,
     p_email: email || null,
   });
-  if (error) throw error;
-  return data;
 }
 
 export async function verifyEmployeePin(employeeId, pin) {
@@ -140,7 +164,15 @@ export async function verifyEmployeePin(employeeId, pin) {
     p_pin: pin,
   });
   if (error) throw error;
-  return Boolean(data);
+  const ok = Boolean(data);
+  // Il PIN resta in memoria per la sessione: serve a ogni chiamata
+  // successiva, che lo ricontrolla sempre lato database.
+  setEmployeeSession(ok ? { id: employeeId, pin } : null);
+  return ok;
+}
+
+export function clearEmployeeSession() {
+  setEmployeeSession(null);
 }
 
 // ---------------------------------------------------------------------
@@ -149,73 +181,64 @@ export async function verifyEmployeePin(employeeId, pin) {
 export async function verifyOwnerCode(code) {
   const { data, error } = await supabase.rpc("verify_owner_code", { p_code: code });
   if (error) throw error;
-  return Boolean(data);
+  const ok = Boolean(data);
+  setOwnerCode(ok ? code : null);
+  return ok;
 }
 
-export async function setOwnerCode(code) {
-  const { error } = await supabase.rpc("set_owner_code", { p_code: code });
+export function clearOwnerSession() {
+  setOwnerCode(null);
+}
+
+export async function changeOwnerCode(newCode) {
+  // set_owner_code usa p_current_code (non p_owner_code come le altre
+  // funzioni): non può passare da ownerRpc, che presuppone il nome comune.
+  const { error } = await supabase.rpc("set_owner_code", { p_new_code: newCode, p_current_code: getOwnerCode() });
   if (error) throw error;
+  // Da qui in poi le chiamate devono ripresentare il nuovo codice.
+  setOwnerCode(newCode);
 }
 
 // ---------------------------------------------------------------------
 // Notifiche email al Titolare (facoltative)
 // ---------------------------------------------------------------------
 export async function getNotificationEmail() {
-  const { data, error } = await supabase.rpc("get_notification_email");
-  if (error) throw error;
+  const data = await ownerRpc("get_notification_email");
   return data || "";
 }
 
 export async function setNotificationEmail(email) {
-  const { error } = await supabase.rpc("set_notification_email", { p_email: email });
-  if (error) throw error;
+  await ownerRpc("set_notification_email", { p_email: email });
 }
 
 export async function hasResendApiKey() {
-  const { data, error } = await supabase.rpc("has_resend_api_key");
-  if (error) throw error;
+  const data = await ownerRpc("has_resend_api_key");
   return Boolean(data);
 }
 
 export async function setResendApiKey(key) {
-  const { error } = await supabase.rpc("set_resend_api_key", { p_key: key });
-  if (error) throw error;
+  await ownerRpc("set_resend_api_key", { p_key: key });
 }
 
 // ---------------------------------------------------------------------
 // Turni
 // ---------------------------------------------------------------------
 export async function getShiftsForEmployeeDate(employeeId, date) {
-  const { data, error } = await supabase
-    .from("shifts")
-    .select("*")
-    .eq("employee_id", employeeId)
-    .eq("date", date)
-    .order("start_time");
+  const session = getEmployeeSession();
+  const { data, error } = await supabase.rpc("employee_shifts_for_date", {
+    p_employee_id: employeeId ?? session?.id,
+    p_pin: session?.pin || "",
+    p_date: date,
+  });
   if (error) throw error;
   return data.map(mapShift);
 }
 
 export async function addShift({ employeeId, date, startTime, endTime }) {
-  const { error } = await supabase
-    .from("shifts")
-    .insert({ employee_id: employeeId, date, start_time: startTime, end_time: endTime, locked: true });
-  if (error) throw error;
-}
-
-export async function getShiftsAdmin({ employeeId, dateFrom, dateTo } = {}) {
-  let query = supabase.from("shifts").select("*").order("date", { ascending: false }).order("start_time");
-  if (employeeId) query = query.eq("employee_id", employeeId);
-  if (dateFrom) query = query.gte("date", dateFrom);
-  if (dateTo) query = query.lte("date", dateTo);
-  const { data, error } = await query;
-  if (error) throw error;
-  return data.map(mapShift);
-}
-
-export async function adminUpdateShift({ id, date, startTime, endTime }) {
-  const { error } = await supabase.rpc("admin_update_shift", {
-    p_shift_id: id,
+  const session = getEmployeeSession();
+  const { error } = await supabase.rpc("employee_add_shift", {
+    p_employee_id: employeeId ?? session?.id,
+    p_pin: session?.pin || "",
     p_date: date,
     p_start_time: startTime,
     p_end_time: endTime,
@@ -223,9 +246,26 @@ export async function adminUpdateShift({ id, date, startTime, endTime }) {
   if (error) throw error;
 }
 
+export async function getShiftsAdmin({ employeeId, dateFrom, dateTo } = {}) {
+  const data = await ownerRpc("admin_get_shifts", {
+    p_employee_id: employeeId || null,
+    p_date_from: dateFrom || null,
+    p_date_to: dateTo || null,
+  });
+  return data.map(mapShift);
+}
+
+export async function adminUpdateShift({ id, date, startTime, endTime }) {
+  await ownerRpc("admin_update_shift", {
+    p_shift_id: id,
+    p_date: date,
+    p_start_time: startTime,
+    p_end_time: endTime,
+  });
+}
+
 export async function adminDeleteShift(id) {
-  const { error } = await supabase.rpc("admin_delete_shift", { p_shift_id: id });
-  if (error) throw error;
+  await ownerRpc("admin_delete_shift", { p_shift_id: id });
 }
 
 // ---------------------------------------------------------------------
@@ -235,33 +275,30 @@ export async function adminDeleteShift(id) {
 // per un giorno passato che non ne ha ancora nessuno: passare invece
 // proposedDate/proposedStartTime/proposedEndTime (shiftId omesso).
 export async function createEditRequest({ shiftId, employeeId, motivo, proposedDate, proposedStartTime, proposedEndTime }) {
-  const { error } = await supabase.from("edit_requests").insert({
-    shift_id: shiftId || null,
-    employee_id: employeeId,
-    motivo: motivo || null,
-    proposed_date: proposedDate || null,
-    proposed_start_time: proposedStartTime || null,
-    proposed_end_time: proposedEndTime || null,
+  const session = getEmployeeSession();
+  const { error } = await supabase.rpc("employee_create_edit_request", {
+    p_employee_id: employeeId ?? session?.id,
+    p_pin: session?.pin || "",
+    p_shift_id: shiftId || null,
+    p_motivo: motivo || null,
+    p_proposed_date: proposedDate || null,
+    p_proposed_start_time: proposedStartTime || null,
+    p_proposed_end_time: proposedEndTime || null,
   });
   if (error) throw error;
 }
 
 export async function getEditRequestsAdmin() {
-  const { data, error } = await supabase
-    .from("edit_requests")
-    .select("*, shift:shifts(date,start_time,end_time)")
-    .order("created_at", { ascending: false });
-  if (error) throw error;
+  const data = await ownerRpc("admin_get_edit_requests");
   return data.map(mapEditRequest);
 }
 
 export async function resolveEditRequest(id, accetta, risposta) {
-  const { error } = await supabase.rpc("resolve_edit_request", {
+  await ownerRpc("resolve_edit_request", {
     p_id: id,
     p_accetta: accetta,
     p_risposta: risposta || null,
   });
-  if (error) throw error;
 }
 
 // ---------------------------------------------------------------------
@@ -276,34 +313,31 @@ export async function createAbsenceRequest({
   timeTo,
   motivo,
 }) {
-  const { error } = await supabase.from("absence_requests").insert({
-    employee_id: employeeId,
-    date_from: dateFrom,
-    date_to: dateTo,
-    intera_giornata: interaGiornata,
-    time_from: interaGiornata ? null : timeFrom,
-    time_to: interaGiornata ? null : timeTo,
-    motivo: motivo || null,
+  const session = getEmployeeSession();
+  const { error } = await supabase.rpc("employee_create_absence_request", {
+    p_employee_id: employeeId ?? session?.id,
+    p_pin: session?.pin || "",
+    p_date_from: dateFrom,
+    p_date_to: dateTo,
+    p_intera_giornata: interaGiornata,
+    p_time_from: interaGiornata ? null : timeFrom,
+    p_time_to: interaGiornata ? null : timeTo,
+    p_motivo: motivo || null,
   });
   if (error) throw error;
 }
 
 export async function getAbsenceRequestsAdmin() {
-  const { data, error } = await supabase
-    .from("absence_requests")
-    .select("*")
-    .order("created_at", { ascending: false });
-  if (error) throw error;
+  const data = await ownerRpc("admin_get_absence_requests");
   return data.map(mapAbsenceRequest);
 }
 
 export async function resolveAbsenceRequest(id, accetta, risposta) {
-  const { error } = await supabase.rpc("resolve_absence_request", {
+  await ownerRpc("resolve_absence_request", {
     p_id: id,
     p_accetta: accetta,
     p_risposta: risposta || null,
   });
-  if (error) throw error;
 }
 
 // ---------------------------------------------------------------------
@@ -311,34 +345,38 @@ export async function resolveAbsenceRequest(id, accetta, risposta) {
 // da parte del dipendente.
 // ---------------------------------------------------------------------
 export async function createShiftProposal({ employeeId, date, startTime, endTime, motivo }) {
-  const { data, error } = await supabase.rpc("create_shift_proposal", {
+  return ownerRpc("create_shift_proposal", {
     p_employee_id: employeeId,
     p_date: date,
     p_start_time: startTime,
     p_end_time: endTime,
     p_motivo: motivo || null,
   });
-  if (error) throw error;
-  return data;
 }
 
 export async function getShiftProposalsAdmin() {
-  const { data, error } = await supabase.rpc("get_shift_proposals_admin");
-  if (error) throw error;
+  const data = await ownerRpc("get_shift_proposals_admin");
   return data.map(mapShiftProposal);
 }
 
 export async function getPendingShiftProposals(employeeId) {
-  const { data, error } = await supabase.rpc("get_pending_shift_proposals", { p_employee_id: employeeId });
+  const session = getEmployeeSession();
+  const { data, error } = await supabase.rpc("get_pending_shift_proposals", {
+    p_employee_id: employeeId ?? session?.id,
+    p_pin: session?.pin || "",
+  });
   if (error) throw error;
   return data.map(mapShiftProposal);
 }
 
 export async function respondShiftProposal(id, accetta, risposta) {
+  const session = getEmployeeSession();
   const { error } = await supabase.rpc("respond_shift_proposal", {
     p_id: id,
     p_accetta: accetta,
     p_risposta: risposta || null,
+    p_employee_id: session?.id,
+    p_pin: session?.pin || "",
   });
   if (error) throw error;
 }
@@ -347,21 +385,11 @@ export async function respondShiftProposal(id, accetta, risposta) {
 // Esito richieste per il dipendente (mostrato al prossimo accesso col PIN)
 // ---------------------------------------------------------------------
 export async function getUnseenResolvedRequests(employeeId) {
+  const session = getEmployeeSession();
+  const params = { p_employee_id: employeeId ?? session?.id, p_pin: session?.pin || "" };
   const [edits, absences] = await Promise.all([
-    supabase
-      .from("edit_requests")
-      .select("*, shift:shifts(date,start_time,end_time)")
-      .eq("employee_id", employeeId)
-      .eq("vista", false)
-      .neq("stato", "in_attesa")
-      .order("risolta_at", { ascending: false }),
-    supabase
-      .from("absence_requests")
-      .select("*")
-      .eq("employee_id", employeeId)
-      .eq("vista", false)
-      .neq("stato", "in_attesa")
-      .order("risolta_at", { ascending: false }),
+    supabase.rpc("employee_get_unseen_edit_requests", params),
+    supabase.rpc("employee_get_unseen_absence_requests", params),
   ]);
   if (edits.error) throw edits.error;
   if (absences.error) throw absences.error;
@@ -372,28 +400,29 @@ export async function getUnseenResolvedRequests(employeeId) {
 }
 
 export async function markEditRequestSeen(id) {
-  const { error } = await supabase.rpc("mark_edit_request_seen", { p_id: id });
-  if (error) throw error;
+  await employeeRpc("mark_edit_request_seen", { p_id: id });
 }
 
 export async function markAbsenceRequestSeen(id) {
-  const { error } = await supabase.rpc("mark_absence_request_seen", { p_id: id });
-  if (error) throw error;
+  await employeeRpc("mark_absence_request_seen", { p_id: id });
 }
 
 // ---------------------------------------------------------------------
 // Pagamenti e riepiloghi
 // ---------------------------------------------------------------------
 export async function getPendingHours() {
-  const { data, error } = await supabase.rpc("get_pending_hours");
-  if (error) throw error;
+  const data = await ownerRpc("get_pending_hours");
   return data.map(mapPendingHours);
 }
 
 // Ore da pagare del singolo dipendente (mai il costo orario), mostrate
 // sulla sua home dopo il PIN.
 export async function getMyPendingHours(employeeId) {
-  const { data, error } = await supabase.rpc("get_pending_hours_for_employee", { p_employee_id: employeeId });
+  const session = getEmployeeSession();
+  const { data, error } = await supabase.rpc("get_pending_hours_for_employee", {
+    p_employee_id: employeeId ?? session?.id,
+    p_pin: session?.pin || "",
+  });
   if (error) throw error;
   const row = data[0];
   if (!row) return { fromDate: null, totalMinutes: 0, totalHours: 0 };
@@ -401,32 +430,23 @@ export async function getMyPendingHours(employeeId) {
 }
 
 export async function markPaid(employeeId, dateTo) {
-  const { error } = await supabase.rpc("mark_paid", { p_employee_id: employeeId, p_date_to: dateTo });
-  if (error) throw error;
+  await ownerRpc("mark_paid", { p_employee_id: employeeId, p_date_to: dateTo });
 }
 
 export async function getPaymentsForEmployee(employeeId) {
-  const { data, error } = await supabase
-    .from("payments")
-    .select("*")
-    .eq("employee_id", employeeId)
-    .order("date_to", { ascending: false });
-  if (error) throw error;
+  const data = await ownerRpc("admin_get_payments", { p_employee_id: employeeId });
   return data.map((p) => ({ id: p.id, employeeId: p.employee_id, dateTo: p.date_to, paidAt: p.paid_at }));
 }
 
 export async function adminDeletePayment(id) {
-  const { error } = await supabase.rpc("admin_delete_payment", { p_id: id });
-  if (error) throw error;
+  await ownerRpc("admin_delete_payment", { p_id: id });
 }
 
 export async function adminUpdatePayment(id, dateTo) {
-  const { error } = await supabase.rpc("admin_update_payment", { p_id: id, p_date_to: dateTo });
-  if (error) throw error;
+  await ownerRpc("admin_update_payment", { p_id: id, p_date_to: dateTo });
 }
 
 export async function getMonthlySummary(year, month) {
-  const { data, error } = await supabase.rpc("get_monthly_summary", { p_year: year, p_month: month });
-  if (error) throw error;
+  const data = await ownerRpc("get_monthly_summary", { p_year: year, p_month: month });
   return data.map(mapMonthlySummary);
 }
