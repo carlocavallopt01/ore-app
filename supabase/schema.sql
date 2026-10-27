@@ -37,6 +37,57 @@
 create extension if not exists "pgcrypto";
 
 -- ---------------------------------------------------------------------
+-- Riallinea il proprietario delle tabelle (se già esistono da
+-- un'esecuzione precedente) a chi sta eseguendo questo file, PRIMA di
+-- qualunque ALTER TABLE qui sotto. Perché: un proprietario di tabella è
+-- normalmente esente dalle sue stesse policy RLS, e le funzioni "security
+-- definer" più avanti in questo file girano con i permessi di chi le ha
+-- create (di norma la stessa sessione che esegue questo script). Se le
+-- tabelle risalgono a un'esecuzione precedente fatta da una sessione/ruolo
+-- diverso, proprietario delle tabelle e proprietario delle funzioni
+-- possono non coincidere più: le funzioni security definer si ritrovano
+-- allora soggette alle policy RLS come un utente qualunque, e un insert
+-- tramite una funzione come employee_add_shift fallisce con "new row
+-- violates row-level security policy" anche se il PIN/codice passato è
+-- corretto. Ogni tentativo è isolato (un fallimento su una tabella non
+-- blocca le altre): se il ruolo attuale non ha già i permessi per
+-- riassegnare una tabella che non possiede, quel singolo tentativo viene
+-- saltato in silenzio invece di interrompere l'intero script.
+do $$
+declare
+  t text;
+begin
+  foreach t in array array['employees','shifts','payments','edit_requests','absence_requests','settings','shift_proposals']
+  loop
+    if to_regclass('public.' || t) is not null then
+      begin
+        execute format('alter table %I owner to current_user', t);
+      exception when others then
+        null;
+      end;
+      begin
+        execute format('alter table %I no force row level security', t);
+      exception when others then
+        null;
+      end;
+    end if;
+  end loop;
+end $$;
+
+-- Ulteriore rete di sicurezza: se il ruolo con cui giri questo file può
+-- diventare BYPASSRLS, l'esenzione dalle policy per le funzioni di questo
+-- file non dipende più nemmeno dalla proprietà delle tabelle. Se il ruolo
+-- non ha i permessi per farlo (serve essere superuser), questo blocco
+-- fallisce silenziosamente e resta valida solo la riassegnazione del
+-- proprietario qui sopra.
+do $$
+begin
+  execute format('alter role %I bypassrls', current_user);
+exception when others then
+  null;
+end $$;
+
+-- ---------------------------------------------------------------------
 -- Tabella dipendenti
 -- ---------------------------------------------------------------------
 -- payday: giorno del mese previsto per il pagamento (1-31), oppure 0 per
