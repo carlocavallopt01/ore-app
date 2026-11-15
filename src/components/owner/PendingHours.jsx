@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useCallback } from "react";
-import { Wallet, ChevronDown, ChevronUp, Undo2, PencilLine, Check, X } from "lucide-react";
+import { Wallet, Gift, ChevronDown, ChevronUp, Undo2, PencilLine, Check, X } from "lucide-react";
 import {
   getPendingHours,
   markPaid,
@@ -7,6 +7,9 @@ import {
   getPaymentsForEmployee,
   adminDeletePayment,
   adminUpdatePayment,
+  accreditBonus,
+  getBonusCreditsAdmin,
+  adminDeleteBonusCredit,
 } from "../../lib/api";
 import {
   getRomeTodayISO,
@@ -18,7 +21,8 @@ import {
   lastPaydayISO,
   minutesBetween,
 } from "../../lib/time";
-import { Button, Card, Field, Input, Modal, ErrorText, Spinner, EmptyState } from "../ui";
+import { Button, Card, Field, Input, Textarea, Modal, ErrorText, Spinner, EmptyState } from "../ui";
+import { DatePickerField } from "../DatePicker";
 import ShiftRow from "./ShiftRow";
 
 const today = getRomeTodayISO();
@@ -27,9 +31,11 @@ export default function PendingHours() {
   const [rows, setRows] = useState(null);
   const [error, setError] = useState("");
   const [payingFor, setPayingFor] = useState(null);
+  const [accreditingFor, setAccreditingFor] = useState(null);
   const [expandedId, setExpandedId] = useState(null);
   const [detailByEmployee, setDetailByEmployee] = useState({});
   const [paymentsByEmployee, setPaymentsByEmployee] = useState({});
+  const [bonusByEmployee, setBonusByEmployee] = useState({});
   const [detailLoading, setDetailLoading] = useState(false);
   const [splitByEmployee, setSplitByEmployee] = useState({});
 
@@ -53,15 +59,21 @@ export default function PendingHours() {
       const entries = await Promise.all(
         needsSplit.map(async (r) => {
           const splitPoint = lastPaydayISO(r.payday, today);
-          const shifts = await getShiftsAdmin({
-            employeeId: r.employeeId,
-            dateFrom: r.fromDate ? addDaysISO(r.fromDate, 1) : undefined,
-          });
+          const dateFrom = r.fromDate ? addDaysISO(r.fromDate, 1) : undefined;
+          const [shifts, bonuses] = await Promise.all([
+            getShiftsAdmin({ employeeId: r.employeeId, dateFrom }),
+            getBonusCreditsAdmin({ employeeId: r.employeeId, dateFrom: r.fromDate || undefined }),
+          ]);
           let overdueMinutes = 0;
           let currentMinutes = 0;
           for (const s of shifts) {
             const mins = minutesBetween(s.startTime, s.endTime);
             if (s.date <= splitPoint) overdueMinutes += mins;
+            else currentMinutes += mins;
+          }
+          for (const b of bonuses) {
+            const mins = Math.round(b.hours * 60);
+            if (b.date <= splitPoint) overdueMinutes += mins;
             else currentMinutes += mins;
           }
           return [
@@ -87,15 +99,17 @@ export default function PendingHours() {
   const loadDetail = useCallback(async (row) => {
     setDetailLoading(true);
     try {
-      const [shifts, payments] = await Promise.all([
+      const [shifts, payments, bonuses] = await Promise.all([
         getShiftsAdmin({
           employeeId: row.employeeId,
           dateFrom: row.fromDate ? addDaysISO(row.fromDate, 1) : undefined,
         }),
         getPaymentsForEmployee(row.employeeId),
+        getBonusCreditsAdmin({ employeeId: row.employeeId, dateFrom: row.fromDate || undefined }),
       ]);
       setDetailByEmployee((prev) => ({ ...prev, [row.employeeId]: shifts }));
       setPaymentsByEmployee((prev) => ({ ...prev, [row.employeeId]: payments }));
+      setBonusByEmployee((prev) => ({ ...prev, [row.employeeId]: bonuses }));
     } catch (e) {
       setError(e.message || "Errore nel caricamento dei turni.");
     } finally {
@@ -198,7 +212,10 @@ export default function PendingHours() {
                       ) : (
                         <>
                           <p className="text-sm text-slate-600 dark:text-slate-300">
-                            {formatDurationHM(r.totalMinutes)} · {formatCurrency(r.totalCost)}
+                            {r.bonusHours > 0
+                              ? `${formatDurationHM(r.totalMinutes - Math.round(r.bonusHours * 60))} lavorate + ${formatDurationHM(Math.round(r.bonusHours * 60))} bonus`
+                              : formatDurationHM(r.totalMinutes)}{" "}
+                            · {formatCurrency(r.totalCost)}
                           </p>
                           <p className="text-xs text-slate-500 dark:text-slate-400">
                             dal {r.fromDate ? formatDateShort(r.fromDate) : "sempre"}
@@ -213,9 +230,14 @@ export default function PendingHours() {
                       <ChevronDown size={16} className="shrink-0 text-slate-400" />
                     )}
                   </button>
-                  <Button variant="secondary" size="sm" disabled={r.totalMinutes === 0} onClick={() => setPayingFor(r)}>
-                    <Wallet size={14} /> Segna come pagato
-                  </Button>
+                  <div className="flex shrink-0 gap-2">
+                    <Button variant="secondary" size="sm" onClick={() => setAccreditingFor(r)}>
+                      <Gift size={14} /> Accredita bonus
+                    </Button>
+                    <Button variant="secondary" size="sm" disabled={r.totalMinutes === 0} onClick={() => setPayingFor(r)}>
+                      <Wallet size={14} /> Segna come pagato
+                    </Button>
+                  </div>
                 </div>
 
                 {expanded && (
@@ -228,6 +250,19 @@ export default function PendingHours() {
                         <p className="text-sm text-slate-500 dark:text-slate-400">Nessun turno trovato.</p>
                       ) : (
                         detail.map((s) => <ShiftRow key={s.id} shift={s} onChanged={() => onShiftChanged(r)} />)
+                      )}
+                    </div>
+
+                    <div className="flex flex-col gap-1.5">
+                      <p className="text-xs font-700 uppercase text-slate-500 dark:text-slate-400">Bonus accreditati</p>
+                      {detailLoading && !bonusByEmployee[r.employeeId] ? (
+                        <Spinner size={16} className="text-indigo-600" />
+                      ) : !bonusByEmployee[r.employeeId] || bonusByEmployee[r.employeeId].length === 0 ? (
+                        <p className="text-sm text-slate-500 dark:text-slate-400">Nessun bonus accreditato.</p>
+                      ) : (
+                        bonusByEmployee[r.employeeId].map((b) => (
+                          <BonusRow key={b.id} bonus={b} onChanged={() => onShiftChanged(r)} />
+                        ))
                       )}
                     </div>
 
@@ -260,6 +295,109 @@ export default function PendingHours() {
           }}
         />
       )}
+
+      {accreditingFor && (
+        <AccreditBonusModal
+          row={accreditingFor}
+          onClose={() => setAccreditingFor(null)}
+          onSaved={() => {
+            setAccreditingFor(null);
+            load();
+          }}
+        />
+      )}
+    </div>
+  );
+}
+
+function AccreditBonusModal({ row, onClose, onSaved }) {
+  const [hours, setHours] = useState("");
+  const [note, setNote] = useState("");
+  const [date, setDate] = useState(today);
+  const [error, setError] = useState("");
+  const [saving, setSaving] = useState(false);
+
+  async function submit() {
+    const h = Number(String(hours).replace(",", "."));
+    if (!h || h <= 0) return setError("Inserisci un numero di ore maggiore di zero.");
+    if (!date) return setError("Inserisci una data.");
+    setSaving(true);
+    setError("");
+    try {
+      await accreditBonus({ employeeId: row.employeeId, hours: h, note: note.trim(), date });
+      onSaved();
+    } catch (e) {
+      setError(e.message || "Errore nel salvataggio.");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <Modal
+      title={`Accredita bonus · ${row.nome}`}
+      onClose={onClose}
+      footer={
+        <>
+          <Button variant="secondary" onClick={onClose}>
+            Annulla
+          </Button>
+          <Button onClick={submit} disabled={saving}>
+            {saving ? <Spinner size={16} /> : "Accredita"}
+          </Button>
+        </>
+      }
+    >
+      <div className="flex flex-col gap-4">
+        <Field label="Ore bonus" hint="Si aggiungono alle ore da pagare, mostrate separate dalle ore lavorate.">
+          <Input inputMode="decimal" value={hours} onChange={(e) => setHours(e.target.value)} placeholder="Es. 3" autoFocus />
+        </Field>
+        <Field label="Data" hint="Giorno di competenza del bonus: determina se rientra nel periodo già scaduto o in quello in corso.">
+          <DatePickerField value={date} max={today} onChange={setDate} />
+        </Field>
+        <Field label="Nota (facoltativa)" hint="Se scritta, compare anche nell'email al dipendente.">
+          <Textarea value={note} onChange={(e) => setNote(e.target.value)} placeholder="Es. premio produttività novembre" />
+        </Field>
+        <ErrorText>{error}</ErrorText>
+      </div>
+    </Modal>
+  );
+}
+
+function BonusRow({ bonus, onChanged }) {
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+
+  async function remove() {
+    if (!confirm(`Annullare il bonus di ${bonus.hours} ore del ${formatDateShort(bonus.date)}? Nessuna nuova email verrà inviata.`)) return;
+    setSaving(true);
+    setError("");
+    try {
+      await adminDeleteBonusCredit(bonus.id);
+      onChanged();
+    } catch (e) {
+      setError(e.message || "Errore nell'eliminazione.");
+      setSaving(false);
+    }
+  }
+
+  return (
+    <div className="flex flex-col gap-1 rounded-lg border border-slate-200 p-2 text-sm dark:border-slate-700">
+      <div className="flex items-center justify-between">
+        <span className="text-slate-600 dark:text-slate-300">
+          {formatDateShort(bonus.date)} · <span className="font-600 text-emerald-700 dark:text-emerald-400">+{bonus.hours}h bonus</span>
+        </span>
+        <button
+          onClick={remove}
+          disabled={saving}
+          title="Annulla questo bonus"
+          className="flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-600 text-red-600 hover:bg-red-50 dark:hover:bg-red-900/30"
+        >
+          {saving ? <Spinner size={13} /> : <Undo2 size={13} />} Annulla
+        </button>
+      </div>
+      {bonus.note && <p className="italic text-slate-500 dark:text-slate-400">"{bonus.note}"</p>}
+      <ErrorText>{error}</ErrorText>
     </div>
   );
 }

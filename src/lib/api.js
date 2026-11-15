@@ -93,6 +93,19 @@ function mapPendingHours(row) {
     totalMinutes: Number(row.total_minutes) || 0,
     totalHours: Number(row.total_hours) || 0,
     totalCost: Number(row.total_cost) || 0,
+    bonusHours: Number(row.bonus_hours) || 0,
+    bonusCost: Number(row.bonus_cost) || 0,
+  };
+}
+
+function mapBonusCredit(row) {
+  return {
+    id: row.id,
+    employeeId: row.employee_id,
+    hours: Number(row.hours) || 0,
+    note: row.note || "",
+    date: row.date,
+    createdAt: row.created_at,
   };
 }
 
@@ -425,8 +438,37 @@ export async function getMyPendingHours(employeeId) {
   });
   if (error) throw error;
   const row = data[0];
-  if (!row) return { fromDate: null, totalMinutes: 0, totalHours: 0 };
-  return { fromDate: row.from_date, totalMinutes: Number(row.total_minutes) || 0, totalHours: Number(row.total_hours) || 0 };
+  if (!row) return { fromDate: null, totalMinutes: 0, totalHours: 0, bonusHours: 0 };
+  return {
+    fromDate: row.from_date,
+    totalMinutes: Number(row.total_minutes) || 0,
+    totalHours: Number(row.total_hours) || 0,
+    bonusHours: Number(row.bonus_hours) || 0,
+  };
+}
+
+// ---------------------------------------------------------------------
+// Bonus accreditati dal Titolare
+// ---------------------------------------------------------------------
+export async function accreditBonus({ employeeId, hours, note, date }) {
+  return ownerRpc("accredit_bonus", {
+    p_employee_id: employeeId,
+    p_hours: hours,
+    p_note: note || null,
+    p_date: date || null,
+  });
+}
+
+export async function getBonusCreditsAdmin({ employeeId, dateFrom } = {}) {
+  const data = await ownerRpc("admin_get_bonus_credits", {
+    p_employee_id: employeeId || null,
+    p_date_from: dateFrom || null,
+  });
+  return data.map(mapBonusCredit);
+}
+
+export async function adminDeleteBonusCredit(id) {
+  await ownerRpc("admin_delete_bonus_credit", { p_id: id });
 }
 
 export async function markPaid(employeeId, dateTo) {

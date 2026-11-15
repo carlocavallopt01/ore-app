@@ -199,6 +199,12 @@ export default function EmployeeSide({ navigate }) {
           <div>
             <p className="text-xs font-600 uppercase tracking-wide text-slate-500 dark:text-slate-400">Ore da conteggiare</p>
             <p className="text-2xl font-700 text-slate-900 dark:text-white">{formatDurationHM(pendingHours.totalMinutes)}</p>
+            {pendingHours.bonusHours > 0 && (
+              <p className="text-xs font-600 text-emerald-600 dark:text-emerald-400">
+                {formatDurationHM(pendingHours.totalMinutes - Math.round(pendingHours.bonusHours * 60))} lavorate +{" "}
+                {formatDurationHM(Math.round(pendingHours.bonusHours * 60))} bonus
+              </p>
+            )}
           </div>
           <p className="text-xs text-slate-500 dark:text-slate-400">
             dal {pendingHours.fromDate ? formatDateShort(pendingHours.fromDate) : "sempre"}

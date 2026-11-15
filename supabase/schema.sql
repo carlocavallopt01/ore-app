@@ -175,6 +175,31 @@ alter table payments enable row level security;
 drop policy if exists "payments anon select" on payments;
 
 -- ---------------------------------------------------------------------
+-- Bonus accreditati dal Titolare: ore aggiunte al monte ore da pagare
+-- di un dipendente (oltre a quelle lavorate), mostrate scomposte sia al
+-- Titolare che al dipendente stesso (es. "100 ore lavorate + 3 bonus").
+-- Entrano nel calcolo di get_pending_hours / get_pending_hours_for_employee
+-- esattamente come i turni, in base alla data indicata rispetto
+-- all'ultimo pagamento registrato.
+-- ---------------------------------------------------------------------
+create table if not exists bonus_credits (
+  id uuid primary key default gen_random_uuid(),
+  employee_id uuid not null references employees(id) on delete cascade,
+  hours numeric not null check (hours > 0),
+  note text,
+  date date not null,
+  created_at timestamptz not null default now()
+);
+
+create index if not exists bonus_credits_employee_date_idx on bonus_credits (employee_id, date);
+
+alter table bonus_credits enable row level security;
+
+-- Nessuna policy per anon: lettura e scrittura solo tramite le funzioni
+-- RPC riservate al Titolare (accredit_bonus, admin_get_bonus_credits,
+-- admin_delete_bonus_credit), più il trigger di notifica email sotto.
+
+-- ---------------------------------------------------------------------
 -- Richieste di modifica turno
 -- ---------------------------------------------------------------------
 -- shift_id è nullable: una richiesta può riferirsi a un turno già
@@ -968,10 +993,121 @@ end;
 $$;
 grant execute on function admin_update_payment(uuid, date, text) to anon;
 
+-- Accredita un bonus di ore a un dipendente (riservato al Titolare).
+-- L'inserimento fa scattare il trigger sotto, che manda l'email al
+-- dipendente se ha un'email impostata.
+drop function if exists accredit_bonus(uuid, numeric, text, date, text);
+
+create or replace function accredit_bonus(
+  p_employee_id uuid,
+  p_hours numeric,
+  p_note text default null,
+  p_date date default null,
+  p_owner_code text default ''
+)
+returns uuid
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_id uuid;
+begin
+  perform assert_owner_code(p_owner_code);
+  if p_hours is null or p_hours <= 0 then
+    raise exception 'Le ore bonus devono essere maggiori di zero.';
+  end if;
+  insert into bonus_credits (employee_id, hours, note, date)
+  values (p_employee_id, p_hours, nullif(trim(coalesce(p_note, '')), ''), coalesce(p_date, current_date))
+  returning id into v_id;
+  return v_id;
+end;
+$$;
+grant execute on function accredit_bonus(uuid, numeric, text, date, text) to anon;
+
+-- Storico dei bonus accreditati (riservato al Titolare), con filtri
+-- facoltativi per dipendente e per data (usato anche per lo spacco
+-- scaduto/in corso in "Da pagare").
+create or replace function admin_get_bonus_credits(
+  p_owner_code text default '',
+  p_employee_id uuid default null,
+  p_date_from date default null
+)
+returns setof bonus_credits
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  perform assert_owner_code(p_owner_code);
+  return query
+    select * from bonus_credits
+    where (p_employee_id is null or employee_id = p_employee_id)
+      and (p_date_from is null or date > p_date_from)
+    order by date desc, created_at desc;
+end;
+$$;
+grant execute on function admin_get_bonus_credits(text, uuid, date) to anon;
+
+-- Annulla un bonus accreditato per errore: nessuna email viene
+-- rimandata, e le ore tornano subito a scomparire dal monte ore da
+-- pagare (come annullare un pagamento o eliminare un turno).
+drop function if exists admin_delete_bonus_credit(uuid);
+
+create or replace function admin_delete_bonus_credit(p_id uuid, p_owner_code text default '')
+returns void
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  perform assert_owner_code(p_owner_code);
+  delete from bonus_credits where id = p_id;
+end;
+$$;
+grant execute on function admin_delete_bonus_credit(uuid, text) to anon;
+
+-- Notifica email al dipendente quando il Titolare gli accredita un
+-- bonus (solo se ha un'email impostata; altrimenti il bonus resta
+-- comunque visibile in app, semplicemente senza email). Testo
+-- provvisorio: da rifinire insieme prima di andare in produzione.
+create or replace function notify_employee_bonus_credited()
+returns trigger
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_email text;
+  v_subject text;
+  v_html text;
+begin
+  select email into v_email from employees where id = new.employee_id;
+  if coalesce(v_email, '') = '' then
+    return new;
+  end if;
+  v_subject := 'ORE: ti è stato accreditato un bonus';
+  v_html := '<p>Ti è stato accreditato un bonus di <b>' || trim(to_char(new.hours, '999999990.99')) || ' ore</b>.</p>';
+  if coalesce(new.note, '') != '' then
+    v_html := v_html || '<p>Nota del Titolare: ' || new.note || '</p>';
+  end if;
+  perform send_email(v_email, v_subject, v_html);
+  return new;
+end;
+$$;
+
+drop trigger if exists trg_notify_employee_bonus_credited on bonus_credits;
+create trigger trg_notify_employee_bonus_credited
+  after insert on bonus_credits
+  for each row execute function notify_employee_bonus_credited();
+
 -- Ore/costo non ancora pagati per ogni dipendente attivo, calcolati dal
 -- giorno successivo all'ultimo pagamento registrato (o da sempre, se il
--- dipendente non è mai stato pagato).
+-- dipendente non è mai stato pagato). total_* includono anche i bonus
+-- accreditati non ancora pagati (bonus_hours/bonus_cost li riportano
+-- anche separati, per mostrarli scomposti nell'interfaccia).
 drop function if exists get_pending_hours();
+drop function if exists get_pending_hours(text);
 
 create or replace function get_pending_hours(p_owner_code text default '')
 returns table (
@@ -982,7 +1118,9 @@ returns table (
   from_date date,
   total_minutes bigint,
   total_hours numeric,
-  total_cost numeric
+  total_cost numeric,
+  bonus_hours numeric,
+  bonus_cost numeric
 )
 language plpgsql
 security definer
@@ -997,18 +1135,26 @@ begin
       e.hourly_rate,
       e.payday,
       p.last_paid,
-      coalesce(sum(extract(epoch from (s.end_time - s.start_time)) / 60), 0)::bigint,
-      round(coalesce(sum(extract(epoch from (s.end_time - s.start_time)) / 60), 0) / 60.0, 2),
-      round(coalesce(sum(extract(epoch from (s.end_time - s.start_time)) / 60), 0) / 60.0 * e.hourly_rate, 2)
+      (coalesce(sh.minutes, 0) + coalesce(b.hours, 0) * 60)::bigint,
+      round((coalesce(sh.minutes, 0) + coalesce(b.hours, 0) * 60) / 60.0, 2),
+      round((coalesce(sh.minutes, 0) + coalesce(b.hours, 0) * 60) / 60.0 * e.hourly_rate, 2),
+      round(coalesce(b.hours, 0), 2),
+      round(coalesce(b.hours, 0) * e.hourly_rate, 2)
     from employees e
     left join lateral (
       select max(date_to) as last_paid from payments where payments.employee_id = e.id
     ) p on true
-    left join shifts s
-      on s.employee_id = e.id
-      and (p.last_paid is null or s.date > p.last_paid)
+    left join lateral (
+      select sum(extract(epoch from (s.end_time - s.start_time)) / 60) as minutes
+      from shifts s
+      where s.employee_id = e.id and (p.last_paid is null or s.date > p.last_paid)
+    ) sh on true
+    left join lateral (
+      select sum(bc.hours) as hours
+      from bonus_credits bc
+      where bc.employee_id = e.id and (p.last_paid is null or bc.date > p.last_paid)
+    ) b on true
     where e.attivo = true
-    group by e.id, e.nome, e.hourly_rate, e.payday, p.last_paid
     order by e.nome;
 end;
 $$;
@@ -1060,13 +1206,18 @@ grant execute on function get_monthly_summary(int, int, text) to anon;
 -- il PIN). A differenza di get_pending_hours() (riservata al Titolare),
 -- non restituisce mai il costo orario né i dati di altri dipendenti: solo
 -- le ore proprie, dallo stesso ultimo pagamento registrato in poi.
+-- total_minutes/total_hours includono anche i bonus non ancora pagati
+-- (bonus_hours li riporta anche separati, per mostrarli scomposti, es.
+-- "100 ore lavorate + 3 ore bonus").
 drop function if exists get_pending_hours_for_employee(uuid);
+drop function if exists get_pending_hours_for_employee(uuid, text);
 
 create or replace function get_pending_hours_for_employee(p_employee_id uuid, p_pin text default '')
 returns table (
   from_date date,
   total_minutes bigint,
-  total_hours numeric
+  total_hours numeric,
+  bonus_hours numeric
 )
 language plpgsql
 security definer
@@ -1077,17 +1228,24 @@ begin
   return query
     select
       p.last_paid,
-      coalesce(sum(extract(epoch from (s.end_time - s.start_time)) / 60), 0)::bigint,
-      round(coalesce(sum(extract(epoch from (s.end_time - s.start_time)) / 60), 0) / 60.0, 2)
+      (coalesce(sh.minutes, 0) + coalesce(b.hours, 0) * 60)::bigint,
+      round((coalesce(sh.minutes, 0) + coalesce(b.hours, 0) * 60) / 60.0, 2),
+      round(coalesce(b.hours, 0), 2)
     from employees e
     left join lateral (
       select max(date_to) as last_paid from payments where payments.employee_id = e.id
     ) p on true
-    left join shifts s
-      on s.employee_id = e.id
-      and (p.last_paid is null or s.date > p.last_paid)
-    where e.id = p_employee_id
-    group by p.last_paid;
+    left join lateral (
+      select sum(extract(epoch from (s.end_time - s.start_time)) / 60) as minutes
+      from shifts s
+      where s.employee_id = e.id and (p.last_paid is null or s.date > p.last_paid)
+    ) sh on true
+    left join lateral (
+      select sum(bc.hours) as hours
+      from bonus_credits bc
+      where bc.employee_id = e.id and (p.last_paid is null or bc.date > p.last_paid)
+    ) b on true
+    where e.id = p_employee_id;
 end;
 $$;
 grant execute on function get_pending_hours_for_employee(uuid, text) to anon;
