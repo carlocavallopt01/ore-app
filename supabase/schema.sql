@@ -57,7 +57,7 @@ do $$
 declare
   t text;
 begin
-  foreach t in array array['employees','shifts','payments','edit_requests','absence_requests','settings','shift_proposals']
+  foreach t in array array['employees','shifts','payments','edit_requests','absence_requests','settings','shift_proposals','login_attempts']
   loop
     if to_regclass('public.' || t) is not null then
       begin
@@ -278,6 +278,98 @@ alter table settings enable row level security;
 -- tramite le funzioni verify_owner_code / set_owner_code.
 
 -- ---------------------------------------------------------------------
+-- Blocco temporaneo dopo troppi tentativi falliti di PIN/codice, con
+-- email di avviso al Titolare. Una riga per "soggetto" (il codice
+-- Titolare, oppure il PIN di un singolo dipendente): dopo 5 tentativi
+-- falliti consecutivi quel soggetto resta bloccato per 15 minuti, anche
+-- se nel frattempo arriva il codice/PIN corretto, e viene inviata
+-- un'unica email di avviso (non una per ogni tentativo). Tabella e
+-- funzione interne, mai raggiungibili direttamente dall'app.
+-- ---------------------------------------------------------------------
+create table if not exists login_attempts (
+  subject text primary key,
+  failed_count int not null default 0,
+  blocked_until timestamptz,
+  last_attempt_at timestamptz not null default now(),
+  alert_sent_at timestamptz
+);
+
+alter table login_attempts enable row level security;
+
+-- Sola lettura, nessuna scrittura: può essere richiamata anche appena
+-- prima di un errore (es. codice sbagliato) senza rischiare di perdere
+-- nulla, a differenza dell'incremento del contatore (vedi sotto).
+create or replace function assert_not_login_blocked(p_subject text)
+returns void
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_blocked_until timestamptz;
+begin
+  select blocked_until into v_blocked_until from login_attempts where subject = p_subject;
+  if v_blocked_until is not null and v_blocked_until > now() then
+    raise exception 'Troppi tentativi falliti. Riprova tra qualche minuto.';
+  end if;
+end;
+$$;
+revoke execute on function assert_not_login_blocked(text) from public, anon;
+
+-- Incrementa davvero il contatore (usata solo da verify_owner_code /
+-- verify_employee_pin, le funzioni dietro la schermata di login): non
+-- solleva mai un'eccezione per un semplice codice/PIN sbagliato, solo
+-- se il soggetto è già bloccato. Importante perché, se una funzione
+-- Postgres solleva un errore, annulla anche le scritture fatte poco
+-- prima nella stessa chiamata: se incrementassimo il contatore e poi
+-- segnalassimo "codice sbagliato" con un errore nella stessa funzione,
+-- l'incremento verrebbe annullato insieme all'errore e non conterebbe
+-- mai nulla. Restituendo invece true/false senza errore, ogni chiamata
+-- fallita si salva per conto suo.
+create or replace function register_login_attempt(p_subject text, p_success boolean, p_label text)
+returns void
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_failed_count int;
+  v_alert_sent_at timestamptz;
+begin
+  perform assert_not_login_blocked(p_subject);
+
+  insert into login_attempts (subject) values (p_subject)
+    on conflict (subject) do nothing;
+
+  if p_success then
+    update login_attempts set failed_count = 0, blocked_until = null, last_attempt_at = now()
+      where subject = p_subject;
+    return;
+  end if;
+
+  update login_attempts
+    set failed_count = failed_count + 1, last_attempt_at = now()
+    where subject = p_subject
+    returning failed_count, alert_sent_at into v_failed_count, v_alert_sent_at;
+
+  if v_failed_count >= 5 then
+    update login_attempts set blocked_until = now() + interval '15 minutes' where subject = p_subject;
+    if v_alert_sent_at is null or v_alert_sent_at < now() - interval '15 minutes' then
+      update login_attempts set alert_sent_at = now() where subject = p_subject;
+      perform notify_owner(
+        'ORE - Tentativi di accesso falliti',
+        format(
+          '<p>Sono stati rilevati <b>5 tentativi falliti consecutivi</b> per: <b>%s</b>.</p><p>L''accesso &egrave; stato bloccato per 15 minuti.</p><p>Se non sei stato tu, qualcuno potrebbe star provando a indovinare il PIN/codice.</p>',
+          p_label
+        )
+      );
+    end if;
+  end if;
+end;
+$$;
+revoke execute on function register_login_attempt(text, boolean, text) from public, anon;
+
+-- ---------------------------------------------------------------------
 -- Funzioni interne di verifica (MAI concesse ad anon/public: le richiama
 -- solo il codice delle altre funzioni qui sotto, che gira con i permessi
 -- del proprietario della funzione indipendentemente dai permessi di chi
@@ -292,6 +384,13 @@ security definer
 set search_path = public
 as $$
 begin
+  -- Controllo di sola lettura: se il soggetto è già bloccato per troppi
+  -- tentativi falliti (contati tramite verify_owner_code, la funzione
+  -- dietro la schermata di login), si ferma qui, senza nemmeno provare
+  -- a leggere il codice vero. Non conta QUESTO tentativo (non potrebbe
+  -- farlo in modo affidabile: vedi commento su register_login_attempt),
+  -- ma rispetta comunque un blocco già scattato, su qualunque funzione.
+  perform assert_not_login_blocked('owner');
   if not exists (select 1 from settings where key = 'owner_code' and value->>'code' = p_code) then
     raise exception 'Codice Titolare non valido';
   end if;
@@ -306,6 +405,9 @@ security definer
 set search_path = public
 as $$
 begin
+  if p_employee_id is not null then
+    perform assert_not_login_blocked('employee:' || p_employee_id::text);
+  end if;
   if p_employee_id is null or not exists (
     select 1 from employees where id = p_employee_id and pin = p_pin and attivo = true
   ) then
@@ -320,26 +422,37 @@ revoke execute on function assert_employee_pin(uuid, text) from public, anon;
 -- ---------------------------------------------------------------------
 create or replace function verify_employee_pin(p_employee_id uuid, p_pin text)
 returns boolean
-language sql
+language plpgsql
 security definer
 set search_path = public
 as $$
-  select exists (
-    select 1 from employees
-    where id = p_employee_id and pin = p_pin and attivo = true
+declare
+  v_ok boolean;
+  v_nome text;
+begin
+  select nome into v_nome from employees where id = p_employee_id;
+  v_ok := p_employee_id is not null and exists (
+    select 1 from employees where id = p_employee_id and pin = p_pin and attivo = true
   );
+  perform register_login_attempt('employee:' || coalesce(p_employee_id::text, 'null'), v_ok, coalesce('PIN di ' || v_nome, 'PIN dipendente'));
+  return v_ok;
+end;
 $$;
 grant execute on function verify_employee_pin(uuid, text) to anon;
 
 create or replace function verify_owner_code(p_code text)
 returns boolean
-language sql
+language plpgsql
 security definer
 set search_path = public
 as $$
-  select exists (
-    select 1 from settings where key = 'owner_code' and value->>'code' = p_code
-  );
+declare
+  v_ok boolean;
+begin
+  v_ok := exists (select 1 from settings where key = 'owner_code' and value->>'code' = p_code);
+  perform register_login_attempt('owner', v_ok, 'codice Titolare');
+  return v_ok;
+end;
 $$;
 grant execute on function verify_owner_code(text) to anon;
 

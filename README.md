@@ -67,9 +67,11 @@ Come nel progetto Scontrino, l'accesso è tramite PIN/codice condiviso (non ci s
 - La chiave API di Resend (se configurata) segue lo stesso principio: si scrive tramite una funzione RPC ma non è mai restituita in chiaro — l'interfaccia sa solo dire "impostata" o "non impostata". L'invio email stesso non è richiamabile dall'esterno: lo usano solo i trigger interni dell'app, mai una chiamata diretta.
 - Per cambiare il codice Titolare serve conoscere quello attuale (non basta più indovinarne uno nuovo).
 
+- Dopo 5 tentativi falliti consecutivi di PIN/codice **sulla schermata di login**, quel codice/PIN resta bloccato per 15 minuti (anche se nel frattempo arriva quello giusto) e al Titolare arriva un'email di avviso (una sola per blocco, non una per ogni tentativo). Il blocco del codice Titolare vale per tutte le funzioni riservate (non solo per il login); il blocco di un PIN dipendente riguarda solo quel dipendente, non gli altri.
+
 Cosa **non** copre questo modello, da tenere presente:
 - È un codice condiviso, non un account personale: chi conosce il PIN di un collega può usarlo come se fosse lui. Per permessi differenziati per persona servirebbe Supabase Auth, un'estensione possibile in futuro ma non necessaria per l'uso interno attuale.
-- Non c'è un limite ai tentativi di PIN/codice (nessun blocco dopo N tentativi sbagliati): un PIN a 4 cifre resta in teoria indovinabile da uno script che ne provi tanti di seguito, molto lentamente nel tempo.
+- Il conteggio dei tentativi falliti funziona in modo affidabile solo passando dalla schermata di login (le funzioni `verify_owner_code`/`verify_employee_pin`): è la strada realistica per chi prova a indovinare un PIN. Chi invece chiamasse direttamente una delle altre funzioni riservate del database con un codice sbagliato (bypassando completamente l'app) non farebbe scattare il contatore su quel singolo tentativo — per un limite tecnico di Postgres: un errore di "codice non valido" annullerebbe anche l'incremento del contatore fatto nello stesso istante. Una volta che il blocco è scattato (tramite il login), però, resta valido su tutte le funzioni, comprese queste.
 
 Se cambi dominio Supabase o rigeneri la chiave anon, nessuna di queste protezioni cambia comportamento: restano valide a prescindere da chi conosce l'URL del progetto.
 
