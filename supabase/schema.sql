@@ -1069,8 +1069,7 @@ grant execute on function admin_delete_bonus_credit(uuid, text) to anon;
 
 -- Notifica email al dipendente quando il Titolare gli accredita un
 -- bonus (solo se ha un'email impostata; altrimenti il bonus resta
--- comunque visibile in app, semplicemente senza email). Testo
--- provvisorio: da rifinire insieme prima di andare in produzione.
+-- comunque visibile in app, semplicemente senza email).
 create or replace function notify_employee_bonus_credited()
 returns trigger
 language plpgsql
