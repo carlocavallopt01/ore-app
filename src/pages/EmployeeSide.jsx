@@ -138,7 +138,7 @@ export default function EmployeeSide({ navigate }) {
     return (
       <Shell footer navigate={navigate}>
         <h1 className="mb-1 text-2xl font-700 text-slate-900 dark:text-white">ORE</h1>
-        <p className="mb-6 text-sm text-slate-500 dark:text-slate-400">Seleziona il tuo nome per timbrare</p>
+        <p className="mb-6 text-sm text-slate-500 dark:text-slate-400">Scegli il tuo nome</p>
         {!employees ? (
           <div className="flex justify-center py-12">
             <Spinner className="text-indigo-600" size={28} />
