@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useCallback } from "react";
-import { ChevronLeft, Lock, Settings, Users, Clock, Inbox, Wallet, CalendarRange, Eye, EyeOff } from "lucide-react";
+import { ChevronLeft, Lock, Settings, Users, Clock, Inbox, Wallet, CalendarRange, Megaphone, Eye, EyeOff } from "lucide-react";
 import {
   verifyOwnerCode,
   changeOwnerCode,
@@ -21,6 +21,7 @@ import ShiftsAdmin from "../components/owner/ShiftsAdmin";
 import RequestsPanel from "../components/owner/RequestsPanel";
 import PendingHours from "../components/owner/PendingHours";
 import MonthlySummary from "../components/owner/MonthlySummary";
+import BroadcastMessage from "../components/owner/BroadcastMessage";
 
 const TABS = [
   { key: "richieste", label: "Richieste", icon: Inbox },
@@ -28,6 +29,7 @@ const TABS = [
   { key: "dipendenti", label: "Dipendenti", icon: Users },
   { key: "turni", label: "Turni", icon: Clock },
   { key: "riepilogo", label: "Riepilogo", icon: CalendarRange },
+  { key: "messaggio", label: "Messaggio", icon: Megaphone },
 ];
 
 export default function OwnerSide({ navigate }) {
@@ -159,6 +161,7 @@ export default function OwnerSide({ navigate }) {
         {tab === "dipendenti" && <EmployeesAdmin />}
         {tab === "turni" && <ShiftsAdmin />}
         {tab === "riepilogo" && <MonthlySummary />}
+        {tab === "messaggio" && <BroadcastMessage />}
       </div>
 
       {showSettings && <SettingsModal onClose={() => setShowSettings(false)} />}

@@ -291,6 +291,33 @@ drop policy if exists "absence_requests anon select" on absence_requests;
 drop policy if exists "absence_requests anon insert" on absence_requests;
 
 -- ---------------------------------------------------------------------
+-- Messaggi broadcast dal Titolare a tutto lo staff (testo libero, es.
+-- un avviso o un promemoria). broadcast_message_seen tiene traccia, per
+-- ogni dipendente, di quali messaggi ha già visto in app: un messaggio
+-- resta "da leggere" per un dipendente finché non lo conferma, anche se
+-- intanto altri lo hanno già fatto.
+-- ---------------------------------------------------------------------
+create table if not exists broadcast_messages (
+  id uuid primary key default gen_random_uuid(),
+  message text not null,
+  created_at timestamptz not null default now()
+);
+
+alter table broadcast_messages enable row level security;
+
+create table if not exists broadcast_message_seen (
+  message_id uuid not null references broadcast_messages(id) on delete cascade,
+  employee_id uuid not null references employees(id) on delete cascade,
+  seen_at timestamptz not null default now(),
+  primary key (message_id, employee_id)
+);
+
+alter table broadcast_message_seen enable row level security;
+
+-- Nessuna policy per anon su nessuna delle due tabelle: lettura e
+-- scrittura solo tramite le funzioni RPC sotto.
+
+-- ---------------------------------------------------------------------
 -- Tabella impostazioni (codice Titolare)
 -- ---------------------------------------------------------------------
 create table if not exists settings (
@@ -923,6 +950,110 @@ begin
 end;
 $$;
 grant execute on function employee_get_unseen_absence_requests(uuid, text) to anon;
+
+-- ---------------------------------------------------------------------
+-- Funzioni RPC: messaggio comune del Titolare a tutto lo staff
+-- ---------------------------------------------------------------------
+-- Invia un messaggio di testo libero a tutti i dipendenti attivi
+-- (riservato al Titolare): lo inserisce una sola volta, e chi ha
+-- un'email impostata riceve anche un'email con lo stesso testo. Il
+-- messaggio in sé è lo stesso per tutti: chi l'ha già visto in app non
+-- lo vede più (vedi employee_get_unseen_broadcasts), ma resta
+-- consultabile nello storico lato Titolare.
+create or replace function send_broadcast_message(p_message text, p_owner_code text default '')
+returns uuid
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_id uuid;
+  v_message text;
+  v_html text;
+  v_emp record;
+begin
+  perform assert_owner_code(p_owner_code);
+  v_message := trim(coalesce(p_message, ''));
+  if v_message = '' then
+    raise exception 'Scrivi un messaggio prima di inviarlo.';
+  end if;
+  insert into broadcast_messages (message) values (v_message) returning id into v_id;
+  v_html := '<p>' || replace(
+    replace(replace(replace(v_message, '&', '&amp;'), '<', '&lt;'), '>', '&gt;'),
+    chr(10), '<br>'
+  ) || '</p>';
+  for v_emp in select email from employees where attivo = true and coalesce(email, '') != '' loop
+    perform send_email(v_emp.email, 'ORE: messaggio dal Titolare', v_html);
+  end loop;
+  return v_id;
+end;
+$$;
+grant execute on function send_broadcast_message(text, text) to anon;
+
+-- Storico dei messaggi inviati (riservato al Titolare).
+create or replace function admin_get_broadcast_messages(p_owner_code text default '')
+returns setof broadcast_messages
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  perform assert_owner_code(p_owner_code);
+  return query select * from broadcast_messages order by created_at desc;
+end;
+$$;
+grant execute on function admin_get_broadcast_messages(text) to anon;
+
+-- Annulla un messaggio inviato per errore: chi non l'ha ancora letto in
+-- app non lo vedrà più (le email già inviate restano comunque
+-- consegnate, come per qualunque email già partita).
+create or replace function admin_delete_broadcast_message(p_id uuid, p_owner_code text default '')
+returns void
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  perform assert_owner_code(p_owner_code);
+  delete from broadcast_messages where id = p_id;
+end;
+$$;
+grant execute on function admin_delete_broadcast_message(uuid, text) to anon;
+
+-- Lato dipendente: messaggi broadcast non ancora visti (mostrati al
+-- prossimo accesso col PIN, come l'esito delle richieste).
+create or replace function employee_get_unseen_broadcasts(p_employee_id uuid, p_pin text default '')
+returns setof broadcast_messages
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  perform assert_employee_pin(p_employee_id, p_pin);
+  return query
+    select bm.* from broadcast_messages bm
+    where not exists (
+      select 1 from broadcast_message_seen s
+      where s.message_id = bm.id and s.employee_id = p_employee_id
+    )
+    order by bm.created_at desc;
+end;
+$$;
+grant execute on function employee_get_unseen_broadcasts(uuid, text) to anon;
+
+create or replace function mark_broadcast_seen(p_id uuid, p_employee_id uuid default null, p_pin text default '')
+returns void
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  perform assert_employee_pin(p_employee_id, p_pin);
+  insert into broadcast_message_seen (message_id, employee_id) values (p_id, p_employee_id)
+  on conflict (message_id, employee_id) do nothing;
+end;
+$$;
+grant execute on function mark_broadcast_seen(uuid, uuid, text) to anon;
 
 -- ---------------------------------------------------------------------
 -- Funzioni RPC: pagamenti e riepiloghi (calcolo al minuto esatto)

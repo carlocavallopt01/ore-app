@@ -400,15 +400,18 @@ export async function respondShiftProposal(id, accetta, risposta) {
 export async function getUnseenResolvedRequests(employeeId) {
   const session = getEmployeeSession();
   const params = { p_employee_id: employeeId ?? session?.id, p_pin: session?.pin || "" };
-  const [edits, absences] = await Promise.all([
+  const [edits, absences, broadcasts] = await Promise.all([
     supabase.rpc("employee_get_unseen_edit_requests", params),
     supabase.rpc("employee_get_unseen_absence_requests", params),
+    supabase.rpc("employee_get_unseen_broadcasts", params),
   ]);
   if (edits.error) throw edits.error;
   if (absences.error) throw absences.error;
+  if (broadcasts.error) throw broadcasts.error;
   return {
     edits: edits.data.map(mapEditRequest),
     absences: absences.data.map(mapAbsenceRequest),
+    broadcasts: broadcasts.data.map(mapBroadcastMessage),
   };
 }
 
@@ -418,6 +421,30 @@ export async function markEditRequestSeen(id) {
 
 export async function markAbsenceRequestSeen(id) {
   await employeeRpc("mark_absence_request_seen", { p_id: id });
+}
+
+export async function markBroadcastSeen(id) {
+  await employeeRpc("mark_broadcast_seen", { p_id: id });
+}
+
+// ---------------------------------------------------------------------
+// Messaggio comune del Titolare a tutto lo staff
+// ---------------------------------------------------------------------
+function mapBroadcastMessage(row) {
+  return { id: row.id, message: row.message, createdAt: row.created_at };
+}
+
+export async function sendBroadcastMessage(message) {
+  return ownerRpc("send_broadcast_message", { p_message: message });
+}
+
+export async function getBroadcastMessagesAdmin() {
+  const data = await ownerRpc("admin_get_broadcast_messages");
+  return data.map(mapBroadcastMessage);
+}
+
+export async function adminDeleteBroadcastMessage(id) {
+  await ownerRpc("admin_delete_broadcast_message", { p_id: id });
 }
 
 // ---------------------------------------------------------------------

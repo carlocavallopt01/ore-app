@@ -11,6 +11,7 @@ import {
   getUnseenResolvedRequests,
   markEditRequestSeen,
   markAbsenceRequestSeen,
+  markBroadcastSeen,
   getPendingShiftProposals,
   respondShiftProposal,
   getMyPendingHours,
@@ -93,7 +94,7 @@ export default function EmployeeSide({ navigate }) {
           loadToday(selected.id);
           getUnseenResolvedRequests(selected.id)
             .then((n) => {
-              if (n.edits.length > 0 || n.absences.length > 0) setNotifications(n);
+              if (n.edits.length > 0 || n.absences.length > 0 || n.broadcasts.length > 0) setNotifications(n);
             })
             .catch(() => {
               // silenzioso: le notifiche non sono critiche per timbrare
@@ -310,7 +311,7 @@ export default function EmployeeSide({ navigate }) {
         />
       ) : (
         notifications &&
-        (notifications.edits.length > 0 || notifications.absences.length > 0) && (
+        (notifications.edits.length > 0 || notifications.absences.length > 0 || notifications.broadcasts.length > 0) && (
           <NotificationsModal notifications={notifications} setNotifications={setNotifications} />
         )
       )}
@@ -366,9 +367,28 @@ function NotificationsModal({ notifications, setNotifications }) {
     }
   }
 
+  async function dismissBroadcast(item) {
+    setBusyId(item.id);
+    try {
+      await markBroadcastSeen(item.id);
+      setNotifications((prev) => ({ ...prev, broadcasts: prev.broadcasts.filter((b) => b.id !== item.id) }));
+    } finally {
+      setBusyId(null);
+    }
+  }
+
   return (
-    <Modal title="Esito richieste" onClose={() => {}}>
+    <Modal title="Notifiche" onClose={() => {}}>
       <div className="flex flex-col gap-3">
+        {notifications.broadcasts.map((b) => (
+          <Card key={b.id} className="p-4">
+            <p className="font-700 text-indigo-700 dark:text-indigo-400">Messaggio dal Titolare</p>
+            <p className="mt-1 whitespace-pre-wrap text-sm text-slate-700 dark:text-slate-200">{b.message}</p>
+            <Button size="sm" className="mt-3" disabled={busyId === b.id} onClick={() => dismissBroadcast(b)}>
+              {busyId === b.id ? <Spinner size={14} /> : "Ho capito"}
+            </Button>
+          </Card>
+        ))}
         {notifications.edits.map((r) => (
           <Card key={r.id} className="p-4">
             <p className={`font-700 ${STATO_TONE[r.stato]}`}>
